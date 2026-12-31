@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
 ### Fixed
 - **FFmpeg 9.0/9.1 compatibility**: replaced the removed `-vsync vfr` flag with `-fps_mode vfr` (supported since FFmpeg 5.1 through 9.x+) in both frame extraction and dual-branch live recording pipelines (`src/ffmpeg/pipeline.rs`), and modernized `-vcodec mjpeg` to `-c:v mjpeg`.
 
