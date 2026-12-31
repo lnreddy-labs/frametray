@@ -1,11 +1,24 @@
 # FrameTray
 
+[![Website & Downloads](https://img.shields.io/badge/Website-lnreddy--labs.github.io%2Fframetray-06b6d4?style=flat-square)](https://lnreddy-labs.github.io/frametray/)
+[![Latest Release](https://img.shields.io/github/v/release/lnreddy-labs/frametray?style=flat-square&label=Release)](https://github.com/lnreddy-labs/frametray/releases/latest)
+[![CI & Release](https://img.shields.io/github/actions/workflow/status/lnreddy-labs/frametray/release.yml?branch=main&style=flat-square&label=CI)](https://github.com/lnreddy-labs/frametray/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-818cf8?style=flat-square)](LICENSE)
+
 **100% local, cross-platform tray-only screen capture, recording, FFmpeg frame-extraction, and live-streaming daemon with native MCP, REST, WebSocket, SSE, MJPEG, and Webhook APIs.**
 
 - **Website & Downloads:** https://lnreddy-labs.github.io/frametray/
-- **Releases & Checksums:** https://github.com/lnreddy-labs/frametray/releases
+- **Releases & Checksums (`SHA256SUMS.txt`):** https://github.com/lnreddy-labs/frametray/releases/latest
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
-FrameTray is the **visual companion to [VoxTray](https://github.com/lnreddy-labs/voxtray)** (`127.0.0.1:4829`). VoxTray captures local audio and transcripts; FrameTray captures your screen, recordings, and deduplicated keyframe timelines (`127.0.0.1:4830`), and pairs them into a single unified meeting bundle for AI assistants and automations.
+| Daemon | Default Address | Role |
+| :--- | :--- | :--- |
+| **[VoxTray](https://github.com/lnreddy-labs/voxtray)** | `http://127.0.0.1:4829` | **Ears** — local dual-channel audio & TinyASR transcripts |
+| **FrameTray** | `http://127.0.0.1:4830` | **Eyes** — screen capture, FFmpeg `dHash` dedup, contact sheets, DVR & live streams |
+| **[DeskTray](https://github.com/lnreddy-labs/desktray)** | `http://127.0.0.1:4831` | **Hands** — UIA3 `@e` ref-graph, raw Chrome CDP `@w` ref-graph, `F12` kill switch |
+| **Any MCP Client** | stdio / HTTP | **Brain** — Claude Desktop, Cursor, Antigravity, VS Code, or custom agents |
+
+FrameTray pairs natively with **VoxTray** (meeting transcripts merged into `frametray_get_meeting_bundle`) and **DeskTray** (post-action visual verification frames via `:4830`).
 
 - **Local-first & zero cloud**: all recordings, extracted frames, SQLite FTS5 indexes, and streams stay on your machine.
 - **Tray-only (or headless)**: native system tray icon with programmatic 32×32 RGBA status badges (Slate = Idle, Crimson = Recording, Amber = Paused, Cyan = Streaming) — zero window clutter, zero external PNG assets.

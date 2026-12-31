@@ -144,6 +144,37 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          echo "Tag version: ${TAG_VER}, Cargo.toml version: ${CARGO_VER}"
+          if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="## [${VER}]" '
+              index($0, ver) == 1 { capture=1; next }
+              capture && /^## \[/ { exit }
+              capture { print }
+            ' CHANGELOG.md > RELEASE_NOTES.md
+          fi
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "FrameTray ${GITHUB_REF_NAME}" > RELEASE_NOTES.md
+          fi
+          cat RELEASE_NOTES.md
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -160,5 +191,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: FrameTray ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           files: dist/*
           generate_release_notes: true
