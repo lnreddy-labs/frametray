@@ -1339,7 +1339,7 @@ mod tests {
                     "1",
                     "-f",
                     "image2pipe",
-                    "-vcodec",
+                    "-c:v",
                     "mjpeg",
                     "pipe:1",
                 ])

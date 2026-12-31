@@ -57,7 +57,8 @@ pub fn build_extract_filter(opts: &ExtractionOptions) -> String {
 }
 
 /// Build FFmpeg CLI arguments to stream extracted candidate frames via `image2pipe` MJPEG.
-/// Using `-vsync vfr` preserves variable frame spacing when `select=...` drops static frames.
+/// Using `-fps_mode vfr` (supported since FFmpeg 5.1; replaces `-vsync`, removed in FFmpeg 9.0)
+/// preserves variable frame spacing when `select=...` drops static frames.
 pub fn build_extract_pipe_args(video_path: &str, opts: &ExtractionOptions) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -90,11 +91,11 @@ pub fn build_extract_pipe_args(video_path: &str, opts: &ExtractionOptions) -> Ve
     args.extend([
         "-vf".to_string(),
         vf,
-        "-vsync".to_string(),
+        "-fps_mode".to_string(),
         "vfr".to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
-        "-vcodec".to_string(),
+        "-c:v".to_string(),
         "mjpeg".to_string(),
         "-q:v".to_string(),
         opts.preset.ffmpeg_mjpeg_q().to_string(),
@@ -131,17 +132,18 @@ pub fn build_dual_branch_live_args(
     args.push(output_mkv_path.to_string());
 
     // Output 2: Live image2pipe MJPEG branch for real-time SSE/WS/MJPEG & MCP streaming.
+    // `-fps_mode` is per-output-stream (unlike removed global `-vsync`).
     let vf = build_extract_filter(opts);
     args.extend([
         "-map".to_string(),
         "0:v".to_string(),
         "-vf".to_string(),
         vf,
-        "-vsync".to_string(),
+        "-fps_mode".to_string(),
         "vfr".to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
-        "-vcodec".to_string(),
+        "-c:v".to_string(),
         "mjpeg".to_string(),
         "-q:v".to_string(),
         opts.preset.ffmpeg_mjpeg_q().to_string(),
@@ -205,4 +207,33 @@ pub fn build_contact_sheet_args(
     ]);
 
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_args_use_fps_mode_not_removed_vsync() {
+        let opts = ExtractionOptions::default();
+
+        let extract = build_extract_pipe_args("meeting.mp4", &opts);
+        assert!(!extract.iter().any(|a| a == "-vsync"));
+        assert!(!extract.iter().any(|a| a == "-vcodec"));
+        assert!(extract.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(extract.windows(2).any(|w| w == ["-c:v", "mjpeg"]));
+
+        let live = build_dual_branch_live_args(
+            &["-f".into(), "lavfi".into(), "-i".into(), "testsrc".into()],
+            "out.mkv",
+            "libx264",
+            &opts,
+        );
+        assert!(!live.iter().any(|a| a == "-vsync"));
+        assert!(!live.iter().any(|a| a == "-vcodec"));
+        // `-fps_mode vfr` must sit on the second (image2pipe) output after `out.mkv`.
+        let mkv_pos = live.iter().position(|a| a == "out.mkv").unwrap();
+        assert!(live[mkv_pos..].windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(live[mkv_pos..].windows(2).any(|w| w == ["-c:v", "mjpeg"]));
+    }
 }

@@ -1,4 +1,4 @@
-/// Incrementally splits a raw FFmpeg `image2pipe` (`-vcodec mjpeg`) byte stream
+/// Incrementally splits a raw FFmpeg `image2pipe` (`-c:v mjpeg`) byte stream
 /// into individual JPEG frames using SOI (`0xFF 0xD8`) and EOI (`0xFF 0xD9`) markers.
 #[derive(Default)]
 pub struct JpegPipeSplitter {

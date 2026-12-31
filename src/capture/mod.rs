@@ -147,7 +147,7 @@ pub async fn capture_jpeg_with_ffmpeg(ffmpeg_bin: &str, input_args: &[String]) -
         "1".to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
-        "-vcodec".to_string(),
+        "-c:v".to_string(),
         "mjpeg".to_string(),
         "-q:v".to_string(),
         "4".to_string(),
