@@ -614,6 +614,93 @@ impl Storage {
         Ok(dir_size_bytes(&self.data_dir))
     }
 
+    /// Return up to `limit` most recent frames captured/extracted since `since`.
+    pub fn list_recent_frames(
+        &self,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<FrameRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, frame_index, timestamp_sec, file_path, width, height, dhash, diff_score, reason, created_at FROM frames ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let sid: String = row.get(1)?;
+            let created: String = row.get(10)?;
+            Ok(FrameRecord {
+                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::nil()),
+                session_id: Uuid::parse_str(&sid).unwrap_or_else(|_| Uuid::nil()),
+                index: row.get::<_, i64>(2)? as usize,
+                timestamp_sec: row.get(3)?,
+                file_path: row.get(4)?,
+                width: row.get::<_, i64>(5)? as u32,
+                height: row.get::<_, i64>(6)? as u32,
+                dhash: row.get(7)?,
+                diff_score: row.get::<_, f64>(8)? as f32,
+                reason: row.get(9)?,
+                created_at: parse_dt(&created),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let f = r?;
+            if f.created_at >= since {
+                out.push(f);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Return up to `limit` most recent timeline events/bookmarks/transcript cues since `since`.
+    pub fn list_recent_events(
+        &self,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<SessionEventRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, timestamp_sec, kind, text, metadata_json, created_at FROM events ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let sid: String = row.get(1)?;
+            let meta: String = row.get(5)?;
+            let created: String = row.get(6)?;
+            Ok(SessionEventRecord {
+                id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::nil()),
+                session_id: Uuid::parse_str(&sid).unwrap_or_else(|_| Uuid::nil()),
+                timestamp_sec: row.get(2)?,
+                kind: row.get(3)?,
+                text: row.get(4)?,
+                metadata: serde_json::from_str(&meta).unwrap_or_default(),
+                created_at: parse_dt(&created),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let e = r?;
+            if e.created_at >= since {
+                out.push(e);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Write `manifest.json` atomically inside the session directory.
     pub fn write_manifest(&self, session: &Session, frames: &[FrameRecord], sheets: &[ContactSheetRecord]) -> Result<PathBuf> {
         let (root, _, _) = self.ensure_session_dirs(session.id)?;

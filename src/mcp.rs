@@ -30,10 +30,12 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::engine::{CaptureScreenshotRequest, FrameTrayEngine, StartRecordingRequest};
+use crate::engine::{
+    CaptureScreenshotRequest, ExtractionConfigPatch, FrameTrayEngine, StartRecordingRequest,
+};
 use crate::models::{
-    CaptureTarget, DaemonEvent, ExtractionOptions, FrameFormat, FramePreset, SessionStatus,
-    WebhookRecord,
+    CaptureTarget, DaemonEvent, ExtractionMode, ExtractionOptions, FrameFormat, FramePreset,
+    SessionStatus, WebhookRecord,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -761,6 +763,60 @@ fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "frametray_search_events",
+            "description": "Search bookmarks, timeline events, and synced VoxTray transcript cues across all sessions using SQLite FTS5 + BM25.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search keywords." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_get_recent_context",
+            "description": "Return frames, bookmarks, and events recorded within the last N minutes (read-only; optionally include bounded inline images).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 15 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 },
+                    "inline_images": { "type": "boolean", "default": false },
+                    "max_inline": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_configure_extraction",
+            "description": "Hot-update default FFmpeg extraction & capture settings (mode, preset, format, scene_threshold, heartbeat_sec, dedup, fps, max_frames) without restarting the daemon.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["hybrid", "scene", "fps", "range"] },
+                    "preset": { "type": "string", "enum": ["compact", "balanced", "crisp"] },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"] },
+                    "scene_threshold": { "type": "number", "minimum": 0.01, "maximum": 0.90 },
+                    "heartbeat_sec": { "type": "number", "minimum": 1.0 },
+                    "dedup_enabled": { "type": "boolean" },
+                    "dedup_max_hamming": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "default_fps": { "type": "number", "minimum": 0.05, "maximum": 30.0 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 2000 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_delete_session",
+            "description": "Delete a recorded or extracted session, its FTS5 index rows, and its session directory from disk.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string" }
+                }
+            }
+        }),
     ]
 }
 
@@ -813,6 +869,10 @@ async fn handle_tools_call(state: &McpState, id: Value, params: &Value) -> JsonR
         "frametray_get_meeting_bundle" => call_get_meeting_bundle(state, &args).await,
         "frametray_annotate_session" => call_annotate_session(state, &args).await,
         "frametray_manage_webhooks" => call_manage_webhooks(state, &args).await,
+        "frametray_search_events" => call_search_events(state, &args),
+        "frametray_get_recent_context" => call_get_recent_context(state, &args).await,
+        "frametray_configure_extraction" => call_configure_extraction(state, &args).await,
+        "frametray_delete_session" => call_delete_session(state, &args).await,
         unknown => {
             return JsonRpcResponse::err(
                 id,
@@ -1427,7 +1487,194 @@ fn is_valid_http_url(raw: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Resources (8 total)
+// Parity tools: search_events, get_recent_context, configure_extraction, delete_session
+// ---------------------------------------------------------------------------
+
+fn call_search_events(state: &McpState, args: &Value) -> Result<Value> {
+    let raw_query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing required parameter `query`"))?;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 100) as usize;
+
+    let events = match crate::api::routes::sanitize_fts_query(raw_query) {
+        Some(fts_q) => state.engine().storage().search_events(&fts_q, limit)?,
+        None => Vec::new(),
+    };
+    Ok(tool_text_result(&json!({
+        "query": raw_query,
+        "count": events.len(),
+        "events": events,
+    })))
+}
+
+async fn call_get_recent_context(state: &McpState, args: &Value) -> Result<Value> {
+    let minutes = args
+        .get("minutes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15)
+        .clamp(1, 1440) as u32;
+    let max_frames = args
+        .get("max_frames")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30)
+        .clamp(1, 200) as usize;
+    let inline_images = args
+        .get("inline_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_inline = args
+        .get("max_inline")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_MAX_INLINE_FRAMES as u64)
+        .clamp(1, HARD_MAX_INLINE_FRAMES as u64) as usize;
+
+    let ctx = state.engine().recent_context(minutes, max_frames).await?;
+    let mut content = vec![json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&ctx).unwrap_or_default(),
+    })];
+
+    if inline_images {
+        // Prefer the most recent frames safely verified inside data_dir.
+        let canonical_root = state
+            .engine()
+            .storage()
+            .data_dir()
+            .canonicalize()
+            .ok();
+        let mut attached = 0usize;
+        for frame in ctx.frames.iter().rev() {
+            if attached >= max_inline {
+                break;
+            }
+            let path = PathBuf::from(&frame.file_path);
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if let Some(ref root) = canonical_root {
+                if !canon.starts_with(root) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&canon) {
+                let mime = match canon
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("jpg") | Some("jpeg") => "image/jpeg",
+                    Some("png") => "image/png",
+                    _ => "image/webp",
+                };
+                content.push(json!({
+                    "type": "image",
+                    "data": BASE64.encode(bytes),
+                    "mimeType": mime,
+                }));
+                attached += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "content": content,
+        "isError": false,
+    }))
+}
+
+async fn call_configure_extraction(state: &McpState, args: &Value) -> Result<Value> {
+    let parse_mode = |v: &Value| -> Result<Option<ExtractionMode>> {
+        match v.get("mode") {
+            None | Some(Value::Null) => Ok(None),
+            Some(raw) => serde_json::from_value(raw.clone())
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid `mode`: {e}")),
+        }
+    };
+    let parse_preset = |v: &Value| -> Result<Option<FramePreset>> {
+        match v.get("preset") {
+            None | Some(Value::Null) => Ok(None),
+            Some(raw) => serde_json::from_value(raw.clone())
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid `preset`: {e}")),
+        }
+    };
+    let parse_format = |v: &Value| -> Result<Option<FrameFormat>> {
+        match v.get("format") {
+            None | Some(Value::Null) => Ok(None),
+            Some(raw) => serde_json::from_value(raw.clone())
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("invalid `format`: {e}")),
+        }
+    };
+
+    let patch = ExtractionConfigPatch {
+        mode: parse_mode(args)?,
+        preset: parse_preset(args)?,
+        format: parse_format(args)?,
+        scene_threshold: args
+            .get("scene_threshold")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        heartbeat_sec: args
+            .get("heartbeat_sec")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        dedup_enabled: args.get("dedup_enabled").and_then(|v| v.as_bool()),
+        dedup_max_hamming: args
+            .get("dedup_max_hamming")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        default_fps: args
+            .get("default_fps")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        max_frames: args
+            .get("max_frames")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+    };
+
+    let updated = state.engine().update_extraction_config(patch).await;
+    Ok(tool_text_result(&serde_json::to_value(updated)?))
+}
+
+async fn call_delete_session(state: &McpState, args: &Value) -> Result<Value> {
+    let raw_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing required parameter `session_id`"))?;
+    let session_id = Uuid::parse_str(raw_id)
+        .map_err(|e| anyhow::anyhow!("invalid `session_id` UUID: {e}"))?;
+
+    if state
+        .engine()
+        .active_session()
+        .await
+        .is_some_and(|s| s.id == session_id)
+    {
+        anyhow::bail!("cannot delete active recording session {session_id}; stop it first");
+    }
+
+    let deleted = state.engine().storage().delete_session(session_id)?;
+    Ok(tool_text_result(&json!({
+        "session_id": session_id,
+        "deleted": deleted,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Resources (9 total)
 // ---------------------------------------------------------------------------
 
 fn resource_definitions() -> Vec<Value> {
@@ -1448,6 +1695,12 @@ fn resource_definitions() -> Vec<Value> {
             "uri": "frametray://live/stream",
             "name": "Live Stream Descriptor",
             "description": "Metadata for the active live stream endpoints (MJPEG/SSE/WS) and latest frame dHash.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "frametray://context/recent",
+            "name": "Recent Context (Last 15 min)",
+            "description": "Recent frames, bookmarks, and events recorded in the last 15 minutes.",
             "mimeType": "application/json"
         }),
         json!({
@@ -1579,6 +1832,14 @@ async fn read_resource(state: &McpState, uri: &str) -> std::result::Result<Value
                     }
                 }),
             ))
+        }
+        "frametray://context/recent" => {
+            let ctx = state
+                .engine()
+                .recent_context(15, 30)
+                .await
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            Ok(json_resource(uri, &serde_json::to_value(ctx).unwrap_or(Value::Null)))
         }
         "frametray://sessions" => {
             let sessions = state
@@ -1961,7 +2222,7 @@ mod tests {
         .await
         .expect("response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 19);
         let names: HashSet<&str> = tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -1982,6 +2243,10 @@ mod tests {
             "frametray_get_meeting_bundle",
             "frametray_annotate_session",
             "frametray_manage_webhooks",
+            "frametray_search_events",
+            "frametray_get_recent_context",
+            "frametray_configure_extraction",
+            "frametray_delete_session",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }
@@ -1997,7 +2262,7 @@ mod tests {
         )
         .await
         .expect("resources response");
-        assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 8);
+        assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 9);
 
         let prompts = dispatch_value(
             &state,

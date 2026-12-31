@@ -41,6 +41,10 @@ pub fn build_router_with_mcp(
         .route("/api/v1/status", get(routes::status))
         .route("/api/v1/targets", get(routes::list_targets))
         .route("/api/v1/config", get(routes::get_config))
+        .route(
+            "/api/v1/config/extraction",
+            get(routes::get_extraction_config).patch(routes::patch_extraction_config),
+        )
         .route("/api/v1/voxtray/status", get(routes::voxtray_status))
         // Capture & recording
         .route("/api/v1/capture", post(routes::capture))
@@ -83,6 +87,7 @@ pub fn build_router_with_mcp(
             "/api/v1/sessions/{id}/bundle",
             get(routes::get_session_bundle),
         )
+        .route("/api/v1/context/recent", get(routes::recent_context))
         .route("/api/v1/search", get(routes::search))
         // Webhooks
         .route(

@@ -2,18 +2,18 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>FrameTray — 100% Local Tray-Only Screen Capture, FFmpeg Frame Extraction &amp; MCP Daemon</title>
-  <meta name="description" content="100% local, pure-Rust tray-only screen capture, recording, smart FFmpeg frame extraction, and live-streaming daemon with native MCP, REST, WebSocket, SSE, MJPEG, and Webhook APIs — visual companion to VoxTray." />
+  <meta name="description" content="100% local, pure-Rust tray-only screen capture, recording, smart FFmpeg frame extraction, and live-streaming daemon with 19 native MCP tools, REST, WebSocket, SSE, MJPEG, and Webhook APIs — visual companion to VoxTray." />
   <meta property="og:title" content="FrameTray — Visual Context for AI Assistants, 100% Local." />
-  <meta property="og:description" content="Cross-platform tray-only screen capture, FFmpeg scene-change/dHash frame extraction, live SSE/WS/MJPEG streaming, and native MCP in pure Rust. Pairs seamlessly with VoxTray." />
+  <meta property="og:description" content="Cross-platform tray-only screen capture, FFmpeg scene-change/dHash frame extraction, live SSE/WS/MJPEG streaming, and 19 native MCP tools in pure Rust. Pairs seamlessly with VoxTray." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://lnreddy-labs.github.io/frametray/" />
   <style>
     :root {
       --bg: #080a0f;
       --bg-elev: #10141f;
-      --bg-card: rgba(20, 25, 38, 0.72);
+      --bg-card: rgba(20, 25, 38, 0.76);
       --border: rgba(148, 163, 184, 0.14);
       --border-strong: rgba(148, 163, 184, 0.28);
       --text: #f1f5f9;
@@ -30,26 +30,34 @@
       --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html {
+      scroll-behavior: smooth;
+      overflow-x: clip;
+      -webkit-text-size-adjust: 100%;
+    }
     body {
       font-family: var(--sans);
       background:
-        radial-gradient(ellipse 80% 50% at 50% -15%, rgba(34, 211, 238, 0.16), transparent 65%),
-        radial-gradient(ellipse 60% 40% at 15% 18%, rgba(129, 140, 248, 0.12), transparent 60%),
+        radial-gradient(ellipse 90% 45% at 50% -12%, rgba(34, 211, 238, 0.16), transparent 65%),
+        radial-gradient(ellipse 65% 38% at 15% 18%, rgba(129, 140, 248, 0.12), transparent 60%),
         var(--bg);
       color: var(--text);
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+      min-height: 100svh;
     }
 
     a { color: inherit; text-decoration: none; }
     code, pre { font-family: var(--mono); }
+    img, svg { max-width: 100%; display: block; }
 
     .container {
+      width: 100%;
       max-width: 1120px;
       margin: 0 auto;
-      padding: 0 24px;
+      padding: 0 clamp(16px, 4vw, 28px);
     }
 
     /* Navigation */
@@ -58,22 +66,26 @@
       top: 0;
       z-index: 40;
       backdrop-filter: blur(14px);
-      background: rgba(8, 10, 15, 0.8);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(8, 10, 15, 0.84);
       border-bottom: 1px solid var(--border);
     }
     .nav {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 64px;
+      gap: 12px;
+      height: 62px;
     }
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       gap: 10px;
       font-weight: 700;
       font-size: 1.05rem;
       letter-spacing: -0.02em;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .brand-icon {
       width: 28px;
@@ -83,7 +95,7 @@
       display: grid;
       place-items: center;
       box-shadow: 0 0 18px rgba(34, 211, 238, 0.4);
-      position: relative;
+      flex-shrink: 0;
     }
     .brand-icon::after {
       content: "";
@@ -95,21 +107,25 @@
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 22px;
-      font-size: 0.92rem;
+      gap: 20px;
+      font-size: 0.9rem;
       color: var(--muted);
+      min-width: 0;
     }
+    .nav-links a { white-space: nowrap; }
     .nav-links a:hover { color: var(--text); }
     .nav-gh {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       padding: 7px 14px;
+      min-height: 36px;
       border-radius: 999px;
       border: 1px solid var(--border-strong);
       color: var(--text);
-      font-size: 0.88rem;
-      font-weight: 500;
+      font-size: 0.86rem;
+      font-weight: 600;
+      flex-shrink: 0;
       transition: border-color 0.15s, background 0.15s;
     }
     .nav-gh:hover {
@@ -117,24 +133,61 @@
       background: rgba(56, 189, 248, 0.08);
     }
 
+    /* Mobile hamburger menu */
+    .menu-toggle {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .mobile-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      padding: 10px clamp(16px, 4vw, 28px) 16px;
+      border-top: 1px solid var(--border);
+      background: rgba(8, 10, 15, 0.96);
+    }
+    .mobile-drawer.open { display: flex; }
+    .mobile-drawer a {
+      padding: 11px 12px;
+      border-radius: 10px;
+      font-size: 0.95rem;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .mobile-drawer a:hover, .mobile-drawer a:active {
+      color: var(--text);
+      background: rgba(56, 189, 248, 0.08);
+    }
+
     /* Hero */
     .hero {
-      padding: 72px 0 54px;
+      padding: clamp(44px, 7vw, 76px) 0 clamp(36px, 5vw, 56px);
       text-align: center;
     }
     .pill {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 8px;
       padding: 6px 14px;
       border-radius: 999px;
       border: 1px solid rgba(34, 211, 238, 0.3);
       background: rgba(34, 211, 238, 0.08);
       color: #67e8f9;
-      font-size: 0.82rem;
+      font-size: clamp(0.72rem, 2.2vw, 0.82rem);
       font-weight: 600;
       letter-spacing: 0.02em;
-      margin-bottom: 24px;
+      margin-bottom: 22px;
+      max-width: 100%;
     }
     .pill-dot {
       width: 7px;
@@ -142,6 +195,7 @@
       border-radius: 50%;
       background: var(--cyan);
       box-shadow: 0 0 10px var(--cyan);
+      flex-shrink: 0;
       animation: pulse 2.2s ease-in-out infinite;
     }
     @keyframes pulse {
@@ -149,12 +203,13 @@
       50% { opacity: 0.55; transform: scale(0.85); }
     }
     .hero h1 {
-      font-size: clamp(2.35rem, 5vw, 3.85rem);
+      font-size: clamp(2rem, 5.4vw, 3.85rem);
       font-weight: 800;
       letter-spacing: -0.035em;
-      line-height: 1.08;
+      line-height: 1.09;
       max-width: 860px;
-      margin: 0 auto 20px;
+      margin: 0 auto 18px;
+      text-wrap: balance;
     }
     .grad {
       background: linear-gradient(120deg, #67e8f9 0%, #38bdf8 45%, #a78bfa 100%);
@@ -163,17 +218,18 @@
       color: transparent;
     }
     .hero p.lead {
-      font-size: 1.12rem;
+      font-size: clamp(0.98rem, 2.2vw, 1.12rem);
       color: var(--muted);
       max-width: 680px;
-      margin: 0 auto 32px;
+      margin: 0 auto 28px;
+      text-wrap: pretty;
     }
     .cta-row {
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
     .btn {
       display: inline-flex;
@@ -181,70 +237,88 @@
       justify-content: center;
       gap: 8px;
       padding: 12px 22px;
+      min-height: 46px;
       border-radius: 10px;
       font-weight: 600;
-      font-size: 0.95rem;
+      font-size: 0.94rem;
       transition: transform 0.12s, background 0.15s, border-color 0.15s, box-shadow 0.15s;
       cursor: pointer;
+      white-space: nowrap;
     }
-    .btn:hover { transform: translateY(-1px); }
     .btn-primary {
       background: linear-gradient(135deg, #06b6d4, #6366f1);
       color: #fff;
       box-shadow: 0 8px 28px rgba(6, 182, 212, 0.3);
-    }
-    .btn-primary:hover {
-      box-shadow: 0 10px 32px rgba(6, 182, 212, 0.42);
     }
     .btn-secondary {
       background: var(--bg-card);
       border: 1px solid var(--border-strong);
       color: var(--text);
     }
-    .btn-secondary:hover {
-      border-color: var(--accent);
-      background: rgba(56, 189, 248, 0.08);
+    @media (hover: hover) {
+      .btn:hover { transform: translateY(-1px); }
+      .btn-primary:hover { box-shadow: 0 10px 32px rgba(6, 182, 212, 0.42); }
+      .btn-secondary:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+      .card:hover, .dl-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
     }
     .release-meta {
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       color: var(--subtle);
       min-height: 22px;
+      padding: 0 8px;
     }
     .release-meta strong { color: var(--muted); font-weight: 600; }
     .release-meta a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 
     /* Showcase Mock Frame */
     .showcase {
-      margin: 42px auto 0;
+      margin: clamp(28px, 5vw, 44px) auto 0;
       max-width: 960px;
+      width: 100%;
       border-radius: 16px;
       border: 1px solid var(--border-strong);
-      background: linear-gradient(180deg, rgba(16, 20, 31, 0.95), rgba(10, 13, 22, 0.95));
+      background: linear-gradient(180deg, rgba(16, 20, 31, 0.96), rgba(10, 13, 22, 0.96));
       box-shadow: 0 28px 90px rgba(0, 0, 0, 0.55);
       overflow: hidden;
       text-align: left;
     }
     .showcase-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      padding: 12px 18px;
+      gap: 8px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--border);
       background: rgba(255, 255, 255, 0.02);
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       color: var(--muted);
     }
-    .bar-left { display: flex; align-items: center; gap: 10px; }
+    .bar-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+      min-width: 0;
+    }
+    .bar-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
     .status-chip {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 3px 10px;
+      padding: 3px 9px;
       border-radius: 999px;
-      font-size: 0.74rem;
+      font-size: 0.7rem;
       font-weight: 700;
       letter-spacing: 0.04em;
       text-transform: uppercase;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .chip-live {
       background: rgba(239, 68, 68, 0.14);
@@ -264,21 +338,23 @@
       color: #6ee7b7;
     }
     .showcase-body {
-      padding: 20px;
+      padding: clamp(14px, 3vw, 20px);
       display: grid;
-      grid-template-columns: 1.35fr 1fr;
-      gap: 18px;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 16px;
     }
     .filmstrip {
       display: grid;
-      grid-template-columns: repeat(2, 1fr);
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 10px;
+      min-width: 0;
     }
     .frame-tile {
       border-radius: 10px;
       border: 1px solid var(--border);
       background: #0d1220;
       overflow: hidden;
+      min-width: 0;
     }
     .frame-art {
       height: 82px;
@@ -300,26 +376,33 @@
     .frame-ts {
       align-self: flex-start;
       font-family: var(--mono);
-      font-size: 0.7rem;
+      font-size: 0.68rem;
       padding: 2px 6px;
       border-radius: 4px;
-      background: rgba(0, 0, 0, 0.62);
+      background: rgba(0, 0, 0, 0.64);
       color: #e2e8f0;
     }
     .frame-meta {
-      padding: 7px 10px;
+      padding: 7px 9px;
       display: flex;
       justify-content: space-between;
-      font-size: 0.72rem;
+      gap: 6px;
+      font-size: 0.7rem;
       font-family: var(--mono);
       color: var(--subtle);
       border-top: 1px solid var(--border);
     }
-    .frame-meta span.reason { color: var(--cyan); }
+    .frame-meta span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .frame-meta span.reason { color: var(--cyan); flex-shrink: 0; }
     .feed-panel {
       display: flex;
       flex-direction: column;
       gap: 10px;
+      min-width: 0;
     }
     .feed-card {
       padding: 11px 13px;
@@ -327,60 +410,68 @@
       background: rgba(255, 255, 255, 0.025);
       border: 1px solid var(--border);
       font-size: 0.82rem;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .feed-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 4px;
+      gap: 6px;
+      margin-bottom: 5px;
       font-size: 0.72rem;
       font-family: var(--mono);
       color: var(--subtle);
     }
     .tag {
-      font-size: 0.68rem;
+      font-size: 0.66rem;
       font-weight: 700;
       padding: 2px 7px;
       border-radius: 5px;
       text-transform: uppercase;
       letter-spacing: 0.03em;
+      white-space: nowrap;
     }
     .tag-mcp { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
     .tag-dedup { background: rgba(251, 191, 36, 0.14); color: #fcd34d; }
     .tag-vox { background: rgba(167, 139, 250, 0.16); color: #c4b5fd; }
-    .feed-card code { color: #cbd5e1; font-size: 0.76rem; }
+    .feed-card code {
+      color: #cbd5e1;
+      font-size: 0.75rem;
+      word-break: break-word;
+    }
 
     /* Sections */
-    section { padding: 72px 0; }
+    section { padding: clamp(46px, 6.5vw, 74px) 0; }
     .section-head {
       text-align: center;
       max-width: 680px;
-      margin: 0 auto 44px;
+      margin: 0 auto clamp(28px, 4vw, 44px);
     }
     .section-head h2 {
-      font-size: clamp(1.75rem, 3.2vw, 2.35rem);
+      font-size: clamp(1.6rem, 3.4vw, 2.35rem);
       font-weight: 800;
       letter-spacing: -0.03em;
+      line-height: 1.15;
       margin-bottom: 10px;
+      text-wrap: balance;
     }
-    .section-head p { color: var(--muted); font-size: 1rem; }
+    .section-head p { color: var(--muted); font-size: clamp(0.94rem, 2vw, 1rem); }
 
     /* Feature Grid */
     .features {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 18px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
     }
     .card {
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 24px;
+      padding: clamp(18px, 2.5vw, 24px);
+      min-width: 0;
       transition: border-color 0.15s, transform 0.15s;
-    }
-    .card:hover {
-      border-color: var(--border-strong);
-      transform: translateY(-2px);
     }
     .icon-box {
       width: 40px;
@@ -394,14 +485,22 @@
       margin-bottom: 14px;
       font-size: 1.1rem;
     }
-    .card h3 { font-size: 1.05rem; margin-bottom: 7px; font-weight: 700; }
-    .card p { color: var(--muted); font-size: 0.9rem; line-height: 1.55; }
+    .card h3 { font-size: 1.04rem; margin-bottom: 7px; font-weight: 700; }
+    .card p { color: var(--muted); font-size: 0.9rem; line-height: 1.56; }
+    .card p code, .section-head code, .dl-note code {
+      color: #bae6fd;
+      background: rgba(56, 189, 248, 0.08);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.82em;
+      word-break: break-word;
+    }
 
     /* Pairing Section */
     .pairing {
       display: grid;
-      grid-template-columns: 1fr auto 1fr;
-      gap: 20px;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      gap: 18px;
       align-items: center;
       max-width: 960px;
       margin: 0 auto;
@@ -410,13 +509,14 @@
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 26px;
+      padding: clamp(20px, 3vw, 26px);
+      min-width: 0;
     }
     .pair-card.highlight { border-color: rgba(34, 211, 238, 0.35); }
     .pair-port {
       display: inline-block;
       font-family: var(--mono);
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       color: var(--cyan);
       background: rgba(34, 211, 238, 0.1);
       border: 1px solid rgba(34, 211, 238, 0.22);
@@ -429,7 +529,7 @@
       background: rgba(167, 139, 250, 0.12);
       border-color: rgba(167, 139, 250, 0.28);
     }
-    .pair-card h3 { font-size: 1.2rem; margin-bottom: 8px; }
+    .pair-card h3 { font-size: 1.18rem; margin-bottom: 8px; }
     .pair-card ul {
       list-style: none;
       display: flex;
@@ -441,21 +541,22 @@
     }
     .pair-card ul li::before { content: "• "; color: var(--accent); }
     .pair-plus {
-      width: 48px;
-      height: 48px;
+      width: 44px;
+      height: 44px;
       border-radius: 50%;
       border: 1px solid var(--border-strong);
       background: var(--bg-elev);
       display: grid;
       place-items: center;
-      font-size: 1.4rem;
+      font-size: 1.35rem;
       font-weight: 700;
       color: var(--accent);
+      flex-shrink: 0;
     }
     .bundle-banner {
       max-width: 960px;
-      margin: 22px auto 0;
-      padding: 16px 22px;
+      margin: 20px auto 0;
+      padding: 15px 18px;
       border-radius: 12px;
       background: rgba(56, 189, 248, 0.06);
       border: 1px solid rgba(56, 189, 248, 0.22);
@@ -463,16 +564,24 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      font-size: 0.9rem;
+      gap: 10px 16px;
+      font-size: 0.88rem;
       color: var(--muted);
     }
-    .bundle-banner code { color: #e0f2fe; font-size: 0.84rem; }
+    .bundle-banner code {
+      color: #e0f2fe;
+      font-size: 0.8rem;
+      background: rgba(0, 0, 0, 0.32);
+      padding: 4px 8px;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+      max-width: 100%;
+    }
 
     /* Downloads */
     .downloads-grid {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 16px;
     }
     .dl-card {
@@ -484,9 +593,9 @@
       flex-direction: column;
       justify-content: space-between;
       position: relative;
+      min-width: 0;
       transition: border-color 0.15s, transform 0.15s;
     }
-    .dl-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
     .dl-card.recommended {
       border-color: rgba(34, 211, 238, 0.55);
       box-shadow: 0 0 32px rgba(34, 211, 238, 0.12);
@@ -498,7 +607,7 @@
       right: 14px;
       background: linear-gradient(135deg, #06b6d4, #6366f1);
       color: #fff;
-      font-size: 0.68rem;
+      font-size: 0.67rem;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.04em;
@@ -507,20 +616,29 @@
     }
     .dl-card.recommended .rec-badge { display: inline-block; }
     .dl-card h3 { font-size: 1.05rem; margin-bottom: 4px; }
-    .dl-sub { font-size: 0.82rem; color: var(--subtle); margin-bottom: 12px; }
-    .dl-note { font-size: 0.8rem; color: var(--muted); margin-bottom: 18px; min-height: 38px; }
-    .dl-file { font-family: var(--mono); font-size: 0.72rem; color: var(--subtle); margin-bottom: 10px; word-break: break-all; }
+    .dl-sub { font-size: 0.82rem; color: var(--subtle); margin-bottom: 10px; }
+    .dl-note { font-size: 0.82rem; color: var(--muted); margin-bottom: 16px; min-height: 40px; }
+    .dl-file {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--subtle);
+      margin-bottom: 10px;
+      overflow-wrap: anywhere;
+    }
     .dl-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 10px 14px;
+      padding: 10px 10px;
+      min-height: 44px;
       border-radius: 9px;
       background: rgba(255, 255, 255, 0.06);
       border: 1px solid var(--border-strong);
       color: var(--text);
-      font-size: 0.86rem;
+      font-size: 0.83rem;
       font-weight: 600;
+      text-align: center;
+      white-space: nowrap;
       transition: background 0.15s, border-color 0.15s;
     }
     .dl-btn:hover { background: rgba(56, 189, 248, 0.14); border-color: var(--accent); }
@@ -530,20 +648,36 @@
       color: #fff;
     }
     .dl-footnote {
-      margin-top: 22px;
-      padding: 16px 20px;
+      margin-top: 20px;
+      padding: 14px 18px;
       border-radius: 12px;
       border: 1px solid var(--border);
       background: rgba(255, 255, 255, 0.02);
-      font-size: 0.85rem;
+      font-size: 0.83rem;
       color: var(--muted);
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
+      gap: 10px 18px;
       justify-content: space-between;
       align-items: center;
     }
-    .dl-footnote code { color: #cbd5e1; background: rgba(0,0,0,0.35); padding: 2px 6px; border-radius: 5px; }
+    .dl-footnote > span {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .dl-footnote code {
+      color: #cbd5e1;
+      background: rgba(0,0,0,0.38);
+      padding: 3px 7px;
+      border-radius: 5px;
+      white-space: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+    }
 
     /* Tabs / Code */
     .tabs {
@@ -551,17 +685,20 @@
       flex-wrap: wrap;
       justify-content: center;
       gap: 8px;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .tab-btn {
-      padding: 8px 16px;
+      padding: 9px 16px;
+      min-height: 40px;
       border-radius: 999px;
       border: 1px solid var(--border);
       background: var(--bg-card);
       color: var(--muted);
-      font-size: 0.86rem;
+      font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
       transition: all 0.15s;
     }
     .tab-btn:hover { color: var(--text); border-color: var(--border-strong); }
@@ -573,7 +710,9 @@
     .tab-panel {
       display: none;
       max-width: 920px;
+      width: 100%;
       margin: 0 auto;
+      min-width: 0;
     }
     .tab-panel.active { display: block; }
     .code-wrap {
@@ -582,66 +721,85 @@
       border: 1px solid var(--border-strong);
       background: #0b0f18;
       overflow: hidden;
+      width: 100%;
     }
     .code-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 16px;
+      gap: 10px;
+      padding: 10px 14px;
       border-bottom: 1px solid var(--border);
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       color: var(--subtle);
       font-family: var(--mono);
+    }
+    .code-head span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .copy-btn {
       background: rgba(255,255,255,0.06);
       border: 1px solid var(--border);
       color: var(--muted);
-      padding: 4px 10px;
+      padding: 5px 11px;
+      min-height: 30px;
       border-radius: 6px;
       font-size: 0.74rem;
+      font-weight: 600;
       cursor: pointer;
       font-family: var(--sans);
+      flex-shrink: 0;
     }
     .copy-btn:hover { color: var(--text); border-color: var(--accent); }
     pre {
-      padding: 18px 20px;
+      padding: 16px;
       overflow-x: auto;
-      font-size: 0.84rem;
-      line-height: 1.6;
+      -webkit-overflow-scrolling: touch;
+      font-size: clamp(0.76rem, 2vw, 0.84rem);
+      line-height: 1.62;
       color: #e2e8f0;
+      tab-size: 2;
     }
 
-    .api-table {
+    .table-wrap {
       width: 100%;
-      border-collapse: collapse;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
       border-radius: var(--radius);
-      overflow: hidden;
       border: 1px solid var(--border);
       background: var(--bg-card);
-      font-size: 0.86rem;
+    }
+    .api-table {
+      width: 100%;
+      min-width: 560px;
+      border-collapse: collapse;
+      font-size: 0.85rem;
     }
     .api-table th, .api-table td {
-      padding: 12px 16px;
+      padding: 12px 15px;
       text-align: left;
       border-bottom: 1px solid var(--border);
+      vertical-align: top;
     }
     .api-table th {
       color: var(--subtle);
       font-weight: 600;
-      font-size: 0.76rem;
+      font-size: 0.74rem;
       text-transform: uppercase;
       letter-spacing: 0.05em;
-      background: rgba(255,255,255,0.02);
+      background: rgba(255,255,255,0.025);
     }
     .api-table tr:last-child td { border-bottom: none; }
-    .api-table td code { color: #7dd3fc; font-size: 0.8rem; }
+    .api-table td:first-child { white-space: nowrap; font-weight: 600; color: var(--text); }
+    .api-table td code { color: #7dd3fc; font-size: 0.79rem; }
 
     /* Footer */
     footer {
       border-top: 1px solid var(--border);
-      padding: 36px 0;
-      font-size: 0.86rem;
+      padding: 32px 0 calc(32px + env(safe-area-inset-bottom, 0px));
+      font-size: 0.85rem;
       color: var(--subtle);
     }
     .foot {
@@ -649,22 +807,61 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 14px 24px;
     }
-    .foot-links { display: flex; flex-wrap: wrap; gap: 20px; }
+    .foot-links { display: flex; flex-wrap: wrap; gap: 12px 20px; }
     .foot-links a:hover { color: var(--text); }
 
-    @media (max-width: 960px) {
-      .features { grid-template-columns: repeat(2, 1fr); }
-      .downloads-grid { grid-template-columns: repeat(2, 1fr); }
+    /* Responsive Breakpoints */
+    @media (max-width: 980px) {
+      .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .downloads-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .showcase-body { grid-template-columns: 1fr; }
       .pairing { grid-template-columns: 1fr; }
       .pair-plus { margin: 0 auto; }
     }
+
+    @media (max-width: 720px) {
+      .nav-links .desktop-only { display: none; }
+      .menu-toggle { display: inline-flex; }
+      .nav-gh span { display: none; }
+      .nav-gh { padding: 7px 10px; }
+    }
+
     @media (max-width: 640px) {
       .features, .downloads-grid { grid-template-columns: 1fr; }
-      .hide-sm { display: none; }
-      .hero { padding: 48px 0 36px; }
+      .dl-note { min-height: 0; }
+      .tabs {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .tab-btn {
+        width: 100%;
+        text-align: center;
+        padding: 9px 10px;
+        min-height: 44px;
+      }
+      .cta-row { flex-direction: column; align-items: stretch; max-width: 340px; margin-left: auto; margin-right: auto; }
+      .btn { width: 100%; }
+      .showcase-bar { flex-direction: column; align-items: flex-start; }
+      .bar-title { white-space: normal; }
+      .bundle-banner { flex-direction: column; align-items: flex-start; }
+      .dl-footnote { flex-direction: column; align-items: flex-start; }
+      .foot { flex-direction: column; align-items: flex-start; }
+      .frame-art { height: 70px; }
+    }
+
+    @media (max-width: 480px) {
+      .frame-meta {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 2px;
+      }
+    }
+
+    @media (max-width: 360px) {
+      .filmstrip { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -675,18 +872,32 @@
         <span class="brand-icon" aria-hidden="true"></span>
         <span>FrameTray</span>
       </a>
-      <nav class="nav-links">
-        <a class="hide-sm" href="#features">Capabilities</a>
-        <a class="hide-sm" href="#pairing">VoxTray Pairing</a>
-        <a class="hide-sm" href="#downloads">Downloads</a>
-        <a class="hide-sm" href="#usage">Usage &amp; MCP</a>
-        <a class="nav-gh" href="https://github.com/lnreddy-labs/frametray" target="_blank" rel="noopener">
+      <nav class="nav-links" aria-label="Primary">
+        <a class="desktop-only" href="#features">Capabilities</a>
+        <a class="desktop-only" href="#pairing">VoxTray Pairing</a>
+        <a class="desktop-only" href="#downloads">Downloads</a>
+        <a class="desktop-only" href="#usage">Usage &amp; MCP</a>
+        <a class="nav-gh" href="https://github.com/lnreddy-labs/frametray" target="_blank" rel="noopener" aria-label="FrameTray GitHub repository">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.92.58.1.79-.25.79-.55v-1.95c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.73.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.06.78 2.13v3.16c0 .31.21.66.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
           </svg>
           <span>GitHub</span>
         </a>
+        <button class="menu-toggle" id="menu-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
       </nav>
+    </div>
+    <div class="mobile-drawer" id="mobile-drawer">
+      <a href="#features">Capabilities</a>
+      <a href="#pairing">VoxTray Pairing</a>
+      <a href="#downloads">Downloads</a>
+      <a href="#usage">Usage &amp; MCP</a>
+      <a href="https://github.com/lnreddy-labs/frametray" target="_blank" rel="noopener">GitHub Repository</a>
     </div>
   </header>
 
@@ -694,10 +905,10 @@
     <!-- Hero -->
     <section class="hero">
       <div class="container">
-        <span class="pill"><span class="pill-dot"></span>Pure Rust &middot; Tray-Only &middot; Native MCP &middot; 100% Local</span>
+        <span class="pill"><span class="pill-dot"></span><span>Pure Rust &middot; Tray-Only &middot; 19 MCP Tools &middot; 100% Local</span></span>
         <h1>Feed Your Screen &amp; Meetings <span class="grad">Directly to AI</span></h1>
         <p class="lead">
-          Cross-platform system-tray daemon that captures screens, records crash-safe video, extracts deduplicated frames via FFmpeg, streams live output over SSE/WS/MJPEG, and exposes 15 native MCP tools — built as the visual companion to <strong>VoxTray</strong>.
+          Cross-platform system-tray daemon that captures screens, records crash-safe video, extracts deduplicated frames via FFmpeg, streams live output over SSE/WS/MJPEG, and exposes 19 native MCP tools — built as the visual companion to <strong>VoxTray</strong>.
         </p>
 
         <div class="cta-row">
@@ -714,11 +925,9 @@
           <div class="showcase-bar">
             <div class="bar-left">
               <span class="status-chip chip-live">Recording</span>
-              <span>Q4 Architecture Sync &middot; 127.0.0.1:4830</span>
+              <span class="bar-title">Q4 Architecture Sync &middot; 127.0.0.1:4830</span>
             </div>
-            <div class="bar-left">
-              <span class="status-chip chip-vox">VoxTray Linked :4829</span>
-            </div>
+            <span class="status-chip chip-vox">VoxTray Linked :4829</span>
           </div>
           <div class="showcase-body">
             <div class="filmstrip">
@@ -797,32 +1006,32 @@
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#9635;</div>
             <h3>Smart FFmpeg Frame Pipeline</h3>
-            <p>Hybrid scene-change detection + heartbeat fallback + 64-bit <code>dHash</code> perceptual deduplication turns long meetings into a handful of token-efficient frames and tiled contact sheets.</p>
+            <p>Hybrid scene-change detection + heartbeat fallback + 64-bit <code>dHash</code> perceptual deduplication turns long meetings into token-efficient keyframes and tiled contact sheets.</p>
           </article>
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#9889;</div>
             <h3>Single-Capture Live Streaming</h3>
-            <p>One FFmpeg process writes crash-safe <code>.mkv</code> video while emitting <code>image2pipe</code> frames in real time over SSE, WebSocket, and live MJPEG preview — with hardware-encoder auto-fallback.</p>
+            <p>One FFmpeg process writes crash-safe <code>.mkv</code> video while emitting <code>image2pipe</code> frames live over SSE, WebSocket, and MJPEG preview — with hardware-encoder auto-fallback.</p>
           </article>
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#10022;</div>
-            <h3>15 Native MCP Tools</h3>
-            <p>Dual-transport JSON-RPC 2.0 (<code>frametray mcp</code> stdio bridge, <code>--standalone</code>, and Streamable HTTP <code>/mcp</code>) with 8 subscribable resources, 3 prompts, <code>only_if_changed</code> hash diffing, and bounded inline images.</p>
+            <h3>19 Native MCP Tools</h3>
+            <p>Dual-transport JSON-RPC 2.0 (<code>frametray mcp</code> bridge, <code>--standalone</code>, and Streamable HTTP <code>/mcp</code>) with 9 subscribable resources, 3 prompts, FTS5 search, live config updates, and <code>only_if_changed</code> hash diffing.</p>
           </article>
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#9201;</div>
-            <h3>Rolling DVR Clip Buffer</h3>
-            <p>Forgot to hit Record? Save the last N seconds on demand via CLI, tray menu, REST, or <code>frametray_save_clip_buffer</code> and extract keyframes retroactively into a searchable session.</p>
+            <h3>Rolling Buffer &amp; Recent Context</h3>
+            <p>Save the last N seconds retroactively via <code>frametray_save_clip_buffer</code>, or read frames and bookmarks from the last 15 minutes instantly via <code>frametray_get_recent_context</code>.</p>
           </article>
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#128268;</div>
             <h3>Cross-Platform Tray-Only</h3>
-            <p>Pure-Rust tray app (<code>tray-icon</code> + <code>tao</code>) with programmatic Slate/Crimson/Amber/Cyan status badges, native OS capture backends (Windows, macOS, Linux X11/Wayland), and a headless mode for CI/servers.</p>
+            <p>Pure-Rust tray app (<code>tray-icon</code> + <code>tao</code>) with macOS Dock hiding, preset/mode submenus, Slate/Crimson/Amber/Cyan RGBA badges, Windows/macOS/Linux backends, and <code>--headless</code> mode.</p>
           </article>
           <article class="card">
             <div class="icon-box" aria-hidden="true">&#128274;</div>
             <h3>100% Local &amp; Locked Down</h3>
-            <p>Binds strictly to <code>127.0.0.1:4830</code> with constant-time Bearer / <code>?token=</code> auth, loopback <code>Origin</code> guard, redacted secrets, path-traversal protection, and HMAC-SHA256 signed local webhooks.</p>
+            <p>Binds strictly to <code>127.0.0.1:4830</code> with constant-time Bearer / <code>?token=</code> auth, loopback <code>Origin</code> guard, secret redaction, path-traversal protection, and HMAC-SHA256 local webhooks.</p>
           </article>
         </div>
       </div>
@@ -854,7 +1063,7 @@
             <ul>
               <li>Auto-mirrors recording start/pause/resume/stop</li>
               <li>Aligns VoxTray SSE cues alongside keyframes</li>
-              <li>15 native <code>frametray_*</code> MCP tools</li>
+              <li>19 native <code>frametray_*</code> MCP tools</li>
             </ul>
           </div>
         </div>
@@ -870,7 +1079,7 @@
       <div class="container">
         <div class="section-head">
           <h2>Downloads</h2>
-          <p>Prebuilt release archives from GitHub Releases, or build directly from source with Cargo. Requires <code>ffmpeg</code> on your <code>PATH</code>.</p>
+          <p>Prebuilt tray-enabled release archives for Windows, macOS, and Linux from GitHub Releases. Requires <code>ffmpeg</code> on your <code>PATH</code>.</p>
         </div>
         <div class="downloads-grid">
           <article class="dl-card" data-os="windows">
@@ -878,7 +1087,7 @@
             <div>
               <h3>Windows</h3>
               <div class="dl-sub">Windows 10 / 11 &middot; x86_64</div>
-              <p class="dl-note">Includes native system tray (<code>--features tray</code>) and DXGI / <code>gdigrab</code> capture.</p>
+              <p class="dl-note">Includes native system tray and DXGI / <code>gdigrab</code> capture.</p>
               <div class="dl-file">frametray-win-x64.zip</div>
             </div>
             <a class="dl-btn" data-dl="win-x64" href="https://github.com/lnreddy-labs/frametray/releases">Download for Windows</a>
@@ -889,7 +1098,7 @@
             <div>
               <h3>macOS (Apple Silicon)</h3>
               <div class="dl-sub">macOS 12+ &middot; arm64</div>
-              <p class="dl-note">Includes native menu-bar tray (<code>--features tray</code>) and <code>avfoundation</code> capture.</p>
+              <p class="dl-note">True menu-bar tray (hidden from Dock) with <code>avfoundation</code> capture.</p>
               <div class="dl-file">frametray-osx-arm64.tar.gz</div>
             </div>
             <a class="dl-btn" data-dl="osx-arm64" href="https://github.com/lnreddy-labs/frametray/releases">Download for Apple Silicon</a>
@@ -900,7 +1109,7 @@
             <div>
               <h3>macOS (Intel)</h3>
               <div class="dl-sub">macOS 12+ &middot; x86_64</div>
-              <p class="dl-note">Includes native menu-bar tray (<code>--features tray</code>) and <code>avfoundation</code> capture.</p>
+              <p class="dl-note">True menu-bar tray (hidden from Dock) with <code>avfoundation</code> capture.</p>
               <div class="dl-file">frametray-osx-x64.tar.gz</div>
             </div>
             <a class="dl-btn" data-dl="osx-x64" href="https://github.com/lnreddy-labs/frametray/releases">Download for Intel Mac</a>
@@ -910,8 +1119,8 @@
             <span class="rec-badge">Recommended</span>
             <div>
               <h3>Linux</h3>
-              <div class="dl-sub">x86_64 &middot; Headless Binary</div>
-              <p class="dl-note">Zero GTK deps. For Linux tray icon, build from source with <code>--features tray</code>.</p>
+              <div class="dl-sub">x86_64 &middot; Tray + Headless</div>
+              <p class="dl-note">Includes system tray (<code>--features tray</code>) plus <code>--headless</code> mode for servers/CI.</p>
               <div class="dl-file">frametray-linux-x64.tar.gz</div>
             </div>
             <a class="dl-btn" data-dl="linux-x64" href="https://github.com/lnreddy-labs/frametray/releases">Download for Linux</a>
@@ -934,10 +1143,10 @@
         </div>
 
         <div class="tabs" role="tablist">
-          <button class="tab-btn active" data-tab="cli" role="tab">CLI &amp; Build</button>
-          <button class="tab-btn" data-tab="mcp-stdio" role="tab">MCP (stdio)</button>
-          <button class="tab-btn" data-tab="mcp-http" role="tab">MCP (Streamable HTTP)</button>
-          <button class="tab-btn" data-tab="apis" role="tab">REST &amp; Streaming APIs</button>
+          <button class="tab-btn active" data-tab="cli" role="tab" aria-selected="true">CLI &amp; Build</button>
+          <button class="tab-btn" data-tab="mcp-stdio" role="tab" aria-selected="false">MCP (stdio)</button>
+          <button class="tab-btn" data-tab="mcp-http" role="tab" aria-selected="false">MCP (HTTP)</button>
+          <button class="tab-btn" data-tab="apis" role="tab" aria-selected="false">REST &amp; Streams</button>
         </div>
 
         <div class="tab-panel active" id="tab-cli">
@@ -946,16 +1155,16 @@
               <span>bash</span>
               <button class="copy-btn" data-copy="code-cli">Copy</button>
             </div>
-            <pre id="code-cli"># Clone and build (headless default, or add --features tray for system tray)
+            <pre id="code-cli"># Clone and build (add --features tray for native system tray)
 git clone https://github.com/lnreddy-labs/frametray.git
 cd frametray
-cargo build --release
+cargo build --release --features tray
 
 # Probe FFmpeg encoders, filters, capture targets &amp; VoxTray status
 frametray devices
 
-# Start daemon (headless or tray) on http://127.0.0.1:4830
-frametray run --headless
+# Start daemon (tray or --headless; add --auto-record to start immediately)
+frametray run --headless --auto-record
 
 # Convert any video into deduplicated WebP keyframes + 2x2 contact sheet
 frametray extract meeting.mp4 --mode hybrid --preset balanced --contact-sheet 2x2
@@ -971,7 +1180,7 @@ frametray config init</pre>
         <div class="tab-panel" id="tab-mcp-stdio">
           <div class="code-wrap">
             <div class="code-head">
-              <span>mcp.json (bridge to running daemon, or add "--standalone")</span>
+              <span>mcp.json (bridge or --standalone)</span>
               <button class="copy-btn" data-copy="code-mcp-stdio">Copy</button>
             </div>
             <pre id="code-mcp-stdio">{
@@ -992,7 +1201,7 @@ frametray config init</pre>
         <div class="tab-panel" id="tab-mcp-http">
           <div class="code-wrap">
             <div class="code-head">
-              <span>mcp.json (Streamable HTTP + SSE resource subscriptions)</span>
+              <span>mcp.json (Streamable HTTP + SSE subscriptions)</span>
               <button class="copy-btn" data-copy="code-mcp-http">Copy</button>
             </div>
             <pre id="code-mcp-http">{
@@ -1006,44 +1215,46 @@ frametray config init</pre>
         </div>
 
         <div class="tab-panel" id="tab-apis">
-          <table class="api-table">
-            <thead>
-              <tr>
-                <th>Category</th>
-                <th>Endpoints (<code>http://127.0.0.1:4830</code>)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Health &amp; Targets</td>
-                <td><code>GET /api/v1/health</code>, <code>/status</code>, <code>/targets</code>, <code>/voxtray/status</code>, <code>/config</code></td>
-              </tr>
-              <tr>
-                <td>Capture &amp; Recording</td>
-                <td><code>POST /api/v1/capture</code>, <code>/recording/{start,stop,pause,resume,toggle}</code>, <code>/buffer/save</code></td>
-              </tr>
-              <tr>
-                <td>Frame Extraction</td>
-                <td><code>POST /api/v1/extract</code> (local JSON path or multipart video upload)</td>
-              </tr>
-              <tr>
-                <td>Sessions &amp; Search</td>
-                <td><code>GET /api/v1/sessions</code>, <code>/sessions/current</code>, <code>GET/PATCH/DELETE /sessions/{id}</code>, <code>/frames</code>, <code>/sheets/{file}</code>, <code>/bookmarks</code>, <code>/bundle</code>, <code>GET /api/v1/search?q=</code></td>
-              </tr>
-              <tr>
-                <td>Live Streams</td>
-                <td><code>GET /api/v1/stream/sse</code>, <code>GET /api/v1/stream/ws</code>, <code>GET /api/v1/stream/mjpeg</code></td>
-              </tr>
-              <tr>
-                <td>Push Webhooks</td>
-                <td><code>GET/POST /api/v1/webhooks</code>, <code>DELETE /webhooks/{id}</code>, <code>POST /webhooks/{id}/test</code>, <code>GET /webhooks/deliveries</code></td>
-              </tr>
-              <tr>
-                <td>Native MCP</td>
-                <td><code>POST /mcp</code> (JSON-RPC 2.0), <code>GET /mcp</code> (SSE notifications), <code>DELETE /mcp</code></td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="api-table">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Endpoints (<code>http://127.0.0.1:4830</code>)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Health &amp; Config</td>
+                  <td><code>GET /api/v1/health</code>, <code>/status</code>, <code>/targets</code>, <code>/voxtray/status</code>, <code>/config</code>, <code>GET/PATCH /api/v1/config/extraction</code></td>
+                </tr>
+                <tr>
+                  <td>Capture &amp; Record</td>
+                  <td><code>POST /api/v1/capture</code>, <code>/recording/{start,stop,pause,resume,toggle}</code>, <code>/buffer/save</code></td>
+                </tr>
+                <tr>
+                  <td>Frame Extraction</td>
+                  <td><code>POST /api/v1/extract</code> (JSON path or multipart video upload)</td>
+                </tr>
+                <tr>
+                  <td>Sessions &amp; Context</td>
+                  <td><code>GET /api/v1/sessions</code>, <code>/sessions/current</code>, <code>GET/PATCH/DELETE /sessions/{id}</code>, <code>/frames</code>, <code>/sheets/{file}</code>, <code>/bookmarks</code>, <code>/bundle</code>, <code>GET /api/v1/context/recent</code>, <code>GET /api/v1/search?q=</code></td>
+                </tr>
+                <tr>
+                  <td>Live Streams</td>
+                  <td><code>GET /api/v1/stream/sse</code>, <code>GET /api/v1/stream/ws</code>, <code>GET /api/v1/stream/mjpeg</code></td>
+                </tr>
+                <tr>
+                  <td>Push Webhooks</td>
+                  <td><code>GET/POST /api/v1/webhooks</code>, <code>DELETE /webhooks/{id}</code>, <code>POST /webhooks/{id}/test</code>, <code>GET /webhooks/deliveries</code></td>
+                </tr>
+                <tr>
+                  <td>Native MCP</td>
+                  <td><code>POST /mcp</code> (19 tools, 9 resources, 3 prompts), <code>GET /mcp</code> (SSE), <code>DELETE /mcp</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -1062,11 +1273,31 @@ frametray config init</pre>
   </footer>
 
   <script>
+    // Mobile nav drawer
+    const menuToggle = document.getElementById('menu-toggle');
+    const mobileDrawer = document.getElementById('mobile-drawer');
+    if (menuToggle && mobileDrawer) {
+      menuToggle.addEventListener('click', () => {
+        const open = mobileDrawer.classList.toggle('open');
+        menuToggle.setAttribute('aria-expanded', String(open));
+      });
+      mobileDrawer.querySelectorAll('a').forEach(a => {
+        a.addEventListener('click', () => {
+          mobileDrawer.classList.remove('open');
+          menuToggle.setAttribute('aria-expanded', 'false');
+        });
+      });
+    }
+
     // Tabs
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.tab;
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.tab-btn').forEach(b => {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
         document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
       });
     });

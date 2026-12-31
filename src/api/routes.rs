@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::api::webhooks::{is_valid_webhook_url, WebhookDelivery};
 use crate::api::ApiState;
-use crate::engine::{CaptureScreenshotRequest, StartRecordingRequest};
+use crate::engine::{CaptureScreenshotRequest, ExtractionConfigPatch, StartRecordingRequest};
 use crate::models::{
     CaptureTarget, ExtractionOptions, FrameFormat, FramePreset, SessionStatus, WebhookRecord,
 };
@@ -151,7 +151,7 @@ fn redact_webhook(mut hook: WebhookRecord) -> WebhookRecord {
 }
 
 /// Sanitize a user search string into a safe FTS5 query by quoting each alphanumeric token.
-fn sanitize_fts_query(raw: &str) -> Option<String> {
+pub fn sanitize_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split_whitespace()
         .map(|t| t.replace('"', ""))
@@ -189,6 +189,7 @@ pub async fn list_targets(State(state): State<ApiState>) -> Result<impl IntoResp
 
 pub async fn get_config(State(state): State<ApiState>) -> impl IntoResponse {
     let mut cfg = state.engine.config().clone();
+    cfg.extraction = state.engine.extraction_config().await;
     cfg.server.auth_token = cfg
         .server
         .auth_token
@@ -202,6 +203,34 @@ pub async fn get_config(State(state): State<ApiState>) -> impl IntoResponse {
         .filter(|s| !s.is_empty())
         .map(|_| "[redacted]".to_string());
     Json(cfg)
+}
+
+pub async fn get_extraction_config(State(state): State<ApiState>) -> impl IntoResponse {
+    Json(state.engine.extraction_config().await)
+}
+
+pub async fn patch_extraction_config(
+    State(state): State<ApiState>,
+    Json(patch): Json<ExtractionConfigPatch>,
+) -> impl IntoResponse {
+    let updated = state.engine.update_extraction_config(patch).await;
+    Json(updated)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RecentContextQuery {
+    pub minutes: Option<u32>,
+    pub max_frames: Option<usize>,
+}
+
+pub async fn recent_context(
+    State(state): State<ApiState>,
+    Query(q): Query<RecentContextQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let minutes = q.minutes.unwrap_or(15);
+    let max_frames = q.max_frames.unwrap_or(30);
+    let ctx = state.engine.recent_context(minutes, max_frames).await?;
+    Ok(Json(ctx))
 }
 
 pub async fn voxtray_status(State(state): State<ApiState>) -> impl IntoResponse {

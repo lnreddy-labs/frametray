@@ -205,6 +205,14 @@ pub fn render_badge_rgba(state: TrayState) -> Vec<u8> {
 /// Stub implementation when compiled without `--features tray`.
 #[cfg(not(feature = "tray"))]
 pub fn run_tray(_engine: FrameTrayEngine) -> anyhow::Result<()> {
+    run_tray_with_auto_record(_engine, false)
+}
+
+#[cfg(not(feature = "tray"))]
+pub fn run_tray_with_auto_record(
+    _engine: FrameTrayEngine,
+    _auto_record: bool,
+) -> anyhow::Result<()> {
     anyhow::bail!(
         "System tray support is not enabled in this build. \
          Rebuild with `--features tray` (on Linux, install `libgtk-3-dev` and \
@@ -219,6 +227,14 @@ pub fn run_tray(_engine: FrameTrayEngine) -> anyhow::Result<()> {
 /// across the `tao` event loop proxy.
 #[cfg(feature = "tray")]
 pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
+    run_tray_with_auto_record(engine, false)
+}
+
+#[cfg(feature = "tray")]
+pub fn run_tray_with_auto_record(
+    engine: FrameTrayEngine,
+    auto_record: bool,
+) -> anyhow::Result<()> {
     use anyhow::Context;
     use chrono::Utc;
     use std::path::Path;
@@ -226,11 +242,15 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tokio::sync::mpsc;
     use tracing::{error, info, warn};
-    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{
+        CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+    };
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use crate::engine::CaptureScreenshotRequest;
-    use crate::models::{CaptureTarget, DaemonEvent, SessionStatus};
+    use crate::engine::{CaptureScreenshotRequest, ExtractionConfigPatch};
+    use crate::models::{
+        CaptureTarget, DaemonEvent, ExtractionMode, FramePreset, SessionStatus,
+    };
 
     const ID_STATUS: &str = "frametray.status";
     const ID_CAPTURE: &str = "frametray.capture";
@@ -238,6 +258,12 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
     const ID_PAUSE_TOGGLE: &str = "frametray.pause_toggle";
     const ID_BOOKMARK: &str = "frametray.bookmark";
     const ID_SAVE_CLIP: &str = "frametray.save_clip";
+    const ID_PRESET_COMPACT: &str = "frametray.preset.compact";
+    const ID_PRESET_BALANCED: &str = "frametray.preset.balanced";
+    const ID_PRESET_CRISP: &str = "frametray.preset.crisp";
+    const ID_MODE_HYBRID: &str = "frametray.mode.hybrid";
+    const ID_MODE_SCENE: &str = "frametray.mode.scene";
+    const ID_MODE_FPS: &str = "frametray.mode.fps";
     const ID_VOXTRAY_LINK: &str = "frametray.voxtray_link";
     const ID_OPEN_FOLDER: &str = "frametray.open_folder";
     const ID_KILL_SWITCH: &str = "frametray.kill_switch";
@@ -250,6 +276,8 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
             state: TrayState,
             status_line: String,
         },
+        PresetChanged(FramePreset),
+        ModeChanged(ExtractionMode),
         VoxTrayAutoLink(bool),
         Exit,
     }
@@ -261,6 +289,8 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
         TogglePause,
         DropBookmark,
         SaveClipBuffer(u32),
+        SetPreset(FramePreset),
+        SetMode(ExtractionMode),
         ToggleVoxTrayAutoLink,
         KillSwitch,
         Quit,
@@ -272,6 +302,12 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
         record_item: MenuItem,
         pause_item: MenuItem,
         bookmark_item: MenuItem,
+        preset_compact: CheckMenuItem,
+        preset_balanced: CheckMenuItem,
+        preset_crisp: CheckMenuItem,
+        mode_hybrid: CheckMenuItem,
+        mode_scene: CheckMenuItem,
+        mode_fps: CheckMenuItem,
         voxtray_item: CheckMenuItem,
     }
 
@@ -308,8 +344,19 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
     let rolling_sec = engine.config().capture.rolling_buffer_sec.max(1);
     let data_dir = engine.config().resolved_data_dir();
     let initial_auto_link = engine.config().voxtray.auto_link_meetings;
+    let initial_preset = engine.config().extraction.preset;
+    let initial_mode = engine.config().extraction.mode;
 
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+
+    // True tray-only behavior on macOS: hide the app from the Dock and Cmd+Tab switcher.
+    #[cfg(target_os = "macos")]
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+
     let proxy = event_loop.create_proxy();
 
     // Forward menu click events onto the tao event loop so the UI thread stays responsive.
@@ -360,6 +407,18 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                         });
                     }
                 });
+
+                if auto_record {
+                    let rec_engine = bg_engine.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = rec_engine
+                            .start_recording(crate::engine::StartRecordingRequest::default())
+                            .await
+                        {
+                            error!(error = %err, "tray auto-record failed to start");
+                        }
+                    });
+                }
 
                 // Subscribe to the EventBus to keep tray badge, tooltip, and menu labels live.
                 let mut rx = bg_engine.bus().subscribe();
@@ -537,6 +596,22 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                                 }
                             }
                         }
+                        WorkerCmd::SetPreset(preset) => {
+                            let patch = ExtractionConfigPatch {
+                                preset: Some(preset),
+                                ..Default::default()
+                            };
+                            let updated = bg_engine.update_extraction_config(patch).await;
+                            let _ = bg_proxy.send_event(UserEvent::PresetChanged(updated.preset));
+                        }
+                        WorkerCmd::SetMode(mode) => {
+                            let patch = ExtractionConfigPatch {
+                                mode: Some(mode),
+                                ..Default::default()
+                            };
+                            let updated = bg_engine.update_extraction_config(patch).await;
+                            let _ = bg_proxy.send_event(UserEvent::ModeChanged(updated.mode));
+                        }
                         WorkerCmd::ToggleVoxTrayAutoLink => {
                             let next = !bg_engine.voxtray_auto_link().await;
                             bg_engine.set_voxtray_auto_link(next).await;
@@ -599,6 +674,58 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                     true,
                     None,
                 );
+                let preset_compact = CheckMenuItem::with_id(
+                    ID_PRESET_COMPACT,
+                    "Compact (768px)",
+                    true,
+                    initial_preset == FramePreset::Compact,
+                    None,
+                );
+                let preset_balanced = CheckMenuItem::with_id(
+                    ID_PRESET_BALANCED,
+                    "Balanced (1280px)",
+                    true,
+                    initial_preset == FramePreset::Balanced,
+                    None,
+                );
+                let preset_crisp = CheckMenuItem::with_id(
+                    ID_PRESET_CRISP,
+                    "Crisp (1920px)",
+                    true,
+                    initial_preset == FramePreset::Crisp,
+                    None,
+                );
+                let preset_menu = Submenu::new("Frame Preset", true);
+                let _ = preset_menu.append(&preset_compact);
+                let _ = preset_menu.append(&preset_balanced);
+                let _ = preset_menu.append(&preset_crisp);
+
+                let mode_hybrid = CheckMenuItem::with_id(
+                    ID_MODE_HYBRID,
+                    "Hybrid (Scene + Heartbeat)",
+                    true,
+                    initial_mode == ExtractionMode::Hybrid,
+                    None,
+                );
+                let mode_scene = CheckMenuItem::with_id(
+                    ID_MODE_SCENE,
+                    "Scene Change Only",
+                    true,
+                    initial_mode == ExtractionMode::Scene,
+                    None,
+                );
+                let mode_fps = CheckMenuItem::with_id(
+                    ID_MODE_FPS,
+                    "Fixed FPS",
+                    true,
+                    matches!(initial_mode, ExtractionMode::Fps | ExtractionMode::Range),
+                    None,
+                );
+                let mode_menu = Submenu::new("Extraction Mode", true);
+                let _ = mode_menu.append(&mode_hybrid);
+                let _ = mode_menu.append(&mode_scene);
+                let _ = mode_menu.append(&mode_fps);
+
                 let voxtray_item = CheckMenuItem::with_id(
                     ID_VOXTRAY_LINK,
                     "VoxTray Auto-Link",
@@ -621,6 +748,8 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                 let _ = menu.append(&bookmark_item);
                 let _ = menu.append(&save_clip_item);
                 let _ = menu.append(&PredefinedMenuItem::separator());
+                let _ = menu.append(&preset_menu);
+                let _ = menu.append(&mode_menu);
                 let _ = menu.append(&voxtray_item);
                 let _ = menu.append(&open_folder_item);
                 let _ = menu.append(&PredefinedMenuItem::separator());
@@ -643,6 +772,12 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                             record_item,
                             pause_item,
                             bookmark_item,
+                            preset_compact,
+                            preset_balanced,
+                            preset_crisp,
+                            mode_hybrid,
+                            mode_scene,
+                            mode_fps,
                             voxtray_item,
                         });
                     }
@@ -668,6 +803,24 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                     }
                     ID_SAVE_CLIP => {
                         let _ = cmd_tx.send(WorkerCmd::SaveClipBuffer(rolling_sec));
+                    }
+                    ID_PRESET_COMPACT => {
+                        let _ = cmd_tx.send(WorkerCmd::SetPreset(FramePreset::Compact));
+                    }
+                    ID_PRESET_BALANCED => {
+                        let _ = cmd_tx.send(WorkerCmd::SetPreset(FramePreset::Balanced));
+                    }
+                    ID_PRESET_CRISP => {
+                        let _ = cmd_tx.send(WorkerCmd::SetPreset(FramePreset::Crisp));
+                    }
+                    ID_MODE_HYBRID => {
+                        let _ = cmd_tx.send(WorkerCmd::SetMode(ExtractionMode::Hybrid));
+                    }
+                    ID_MODE_SCENE => {
+                        let _ = cmd_tx.send(WorkerCmd::SetMode(ExtractionMode::Scene));
+                    }
+                    ID_MODE_FPS => {
+                        let _ = cmd_tx.send(WorkerCmd::SetMode(ExtractionMode::Fps));
                     }
                     ID_VOXTRAY_LINK => {
                         let _ = cmd_tx.send(WorkerCmd::ToggleVoxTrayAutoLink);
@@ -713,6 +866,22 @@ pub fn run_tray(engine: FrameTrayEngine) -> anyhow::Result<()> {
                                 handle.bookmark_item.set_enabled(false);
                             }
                         }
+                    }
+                }
+                UserEvent::PresetChanged(preset) => {
+                    if let Some(ref handle) = ui {
+                        handle.preset_compact.set_checked(preset == FramePreset::Compact);
+                        handle.preset_balanced.set_checked(preset == FramePreset::Balanced);
+                        handle.preset_crisp.set_checked(preset == FramePreset::Crisp);
+                    }
+                }
+                UserEvent::ModeChanged(mode) => {
+                    if let Some(ref handle) = ui {
+                        handle.mode_hybrid.set_checked(mode == ExtractionMode::Hybrid);
+                        handle.mode_scene.set_checked(mode == ExtractionMode::Scene);
+                        handle
+                            .mode_fps
+                            .set_checked(matches!(mode, ExtractionMode::Fps | ExtractionMode::Range));
                     }
                 }
                 UserEvent::VoxTrayAutoLink(enabled) => {

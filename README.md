@@ -10,7 +10,7 @@ FrameTray is the **visual companion to [VoxTray](https://github.com/lnreddy-labs
 - **Local-first & zero cloud**: all recordings, extracted frames, SQLite FTS5 indexes, and streams stay on your machine.
 - **Tray-only (or headless)**: native system tray icon with programmatic 32×32 RGBA status badges (Slate = Idle, Crimson = Recording, Amber = Paused, Cyan = Streaming) — zero window clutter, zero external PNG assets.
 - **Single-capture dual-branch FFmpeg pipeline**: simultaneously writes a `.mkv` recording (with rolling DVR clip buffer) and streams `image2pipe` frames through `showinfo` scene detection + 64-bit perceptual dHash deduplication.
-- **AI-ready MCP server (dual transport)**: exposes **15 tools**, **8 resources**, and **3 prompts** over both **Streamable HTTP** (`POST/GET /mcp`) and **`stdio`** (bridge or standalone).
+- **AI-ready MCP server (dual transport)**: exposes **19 tools**, **9 resources**, and **3 prompts** over both **Streamable HTTP** (`POST/GET /mcp`) and **`stdio`** (bridge or standalone).
 - **VoxTray pairing**: automatically mirrors recording lifecycle (`start`/`pause`/`resume`/`stop`), ingests live transcript cues over SSE, and merges frames + contact sheets + events + transcripts via `frametray_get_meeting_bundle`.
 
 ---
@@ -114,7 +114,7 @@ cargo build --release
   cargo build --release --features tray
   ```
 
-> **Note:** Prebuilt Linux release archives ship in headless mode by default to avoid GTK/AppIndicator runtime dependencies. Rebuild locally with `--features tray` if you want the Linux tray icon.
+> **Note:** Prebuilt Linux release archives include `--features tray` and still support `--headless` for servers/CI.
 
 ---
 
@@ -123,8 +123,8 @@ cargo build --release
 | Command | Description |
 | :--- | :--- |
 | `frametray` | Default entrypoint: launches the system tray if compiled with `--features tray` (and not `--headless`), otherwise starts the headless HTTP/MCP daemon. |
-| `frametray run [--headless] [--host 127.0.0.1] [--port 4830] [--synthetic]` | Run the daemon. `--synthetic` uses FFmpeg's `lavfi` `testsrc` backend for display-free testing and CI. |
-| `frametray mcp [--standalone] [--url http://127.0.0.1:4830/mcp]` | Run the MCP server over `stdio`. Bridges to the running daemon by default, or serves directly in-process with `--standalone`. |
+| `frametray run [--headless] [--host 127.0.0.1] [--port 4830] [--synthetic] [--auto-record]` | Run the daemon. `--synthetic` uses FFmpeg's `lavfi` `testsrc` backend; `--auto-record` begins recording immediately. |
+| `frametray mcp [--standalone] [--url http://127.0.0.1:4830/mcp] [--api-key ...]` | Run the MCP server over `stdio`. Bridges to the running daemon by default, or serves directly in-process with `--standalone`. |
 | `frametray capture [--output path] [--preset balanced] [--format webp] [--region x,y,w,h] [--synthetic]` | Capture a single screenshot immediately. |
 | `frametray extract <video> [--title ...] [--mode hybrid\|scene\|fps\|range] [--preset compact\|balanced\|crisp] [--format webp\|jpeg\|png] [--scene-threshold 0.06] [--heartbeat-sec 20] [--fps 0.5] [--start s] [--end s] [--max-frames 240] [--no-dedup] [--contact-sheet 3x3] [--json]` | Extract deduplicated keyframes (+ optional contact sheet storyboard) from any local video file into a session. |
 | `frametray devices` | Probe FFmpeg version/encoders/filters, capture targets & OS screen-recording permissions, data directories, and VoxTray reachability. |
@@ -267,12 +267,17 @@ FrameTray speaks native JSON-RPC 2.0 MCP over **Streamable HTTP** (`http://127.0
 | 13 | `frametray_get_meeting_bundle` | Retrieve combined session metadata, frames, contact sheets, events, and VoxTray transcript. |
 | 14 | `frametray_annotate_session` | Add a timestamped bookmark or note to a session timeline. |
 | 15 | `frametray_manage_webhooks` | Manage HMAC-signed push webhooks (`list`, `create`, `delete`, `test`). |
+| 16 | `frametray_search_events` | SQLite FTS5 + BM25 search across bookmarks, events, and synced VoxTray transcript cues. |
+| 17 | `frametray_get_recent_context` | Read-only frames and events from the last `N` minutes (default `15`), with optional bounded inline images. |
+| 18 | `frametray_configure_extraction` | Hot-update default extraction settings (`mode`, `preset`, `format`, `scene_threshold`, `heartbeat_sec`, `dedup`, `fps`, `max_frames`). |
+| 19 | `frametray_delete_session` | Delete an inactive session, its FTS5 index rows, and its directory from disk. |
 
-### MCP Resources (8)
+### MCP Resources (9)
 
 - `frametray://status`
 - `frametray://frame/latest`
 - `frametray://live/stream`
+- `frametray://context/recent`
 - `frametray://sessions`
 - `frametray://sessions/{id}/manifest`
 - `frametray://sessions/{id}/frame/{n}`

@@ -160,7 +160,7 @@ async fn mcp_streamable_http_full_contract() {
     assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(init["result"]["serverInfo"]["name"], "frametray");
 
-    // 2. tools/list — all 15 tools
+    // 2. tools/list — all 19 tools
     let (_, tools_resp) = rpc_post(
         &client,
         &mcp_url,
@@ -169,7 +169,7 @@ async fn mcp_streamable_http_full_contract() {
     )
     .await;
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 19);
     let tool_names: HashSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "frametray_status",
@@ -187,11 +187,15 @@ async fn mcp_streamable_http_full_contract() {
         "frametray_get_meeting_bundle",
         "frametray_annotate_session",
         "frametray_manage_webhooks",
+        "frametray_search_events",
+        "frametray_get_recent_context",
+        "frametray_configure_extraction",
+        "frametray_delete_session",
     ] {
         assert!(tool_names.contains(expected), "missing tool {expected}");
     }
 
-    // 3. resources/list — all 8
+    // 3. resources/list — all 9
     let (_, res_resp) = rpc_post(
         &client,
         &mcp_url,
@@ -199,7 +203,7 @@ async fn mcp_streamable_http_full_contract() {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
     )
     .await;
-    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 8);
+    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 9);
 
     // 4. prompts/list — all 3
     let (_, prompts_resp) = rpc_post(
@@ -555,7 +559,7 @@ async fn mcp_stdio_standalone_over_real_pipes() {
         .unwrap();
     stdin.flush().await.unwrap();
 
-    // 3. tools/list returns all 15 tools cleanly without interleaved stderr logs.
+    // 3. tools/list returns all 19 tools cleanly without interleaved stderr logs.
     let tools = send_and_recv(
         &mut stdin,
         &mut lines,
@@ -563,7 +567,7 @@ async fn mcp_stdio_standalone_over_real_pipes() {
     )
     .await;
     assert_eq!(tools["id"], 2);
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
 
     // 4. Capture a real screenshot via stdio standalone.
     let cap = send_and_recv(

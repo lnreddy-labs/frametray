@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::capture::{CaptureBackend, TargetInventory};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ExtractionConfig};
 use crate::events::EventBus;
 use crate::ffmpeg::{self, dedup, parser, pipeline, FfmpegInfo};
 use crate::models::{
@@ -109,6 +109,30 @@ pub struct MeetingBundle {
     pub voxtray_transcript: Option<serde_json::Value>,
 }
 
+/// Partial runtime patch for default extraction settings (`PATCH /api/v1/config/extraction` & MCP).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExtractionConfigPatch {
+    pub mode: Option<ExtractionMode>,
+    pub preset: Option<FramePreset>,
+    pub format: Option<FrameFormat>,
+    pub scene_threshold: Option<f32>,
+    pub heartbeat_sec: Option<f32>,
+    pub dedup_enabled: Option<bool>,
+    pub dedup_max_hamming: Option<u32>,
+    pub default_fps: Option<f32>,
+    pub max_frames: Option<usize>,
+}
+
+/// Read-only snapshot of frames and events captured over the last N minutes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentContext {
+    pub minutes: u32,
+    pub since: DateTime<Utc>,
+    pub frames: Vec<FrameRecord>,
+    pub events: Vec<SessionEventRecord>,
+    pub session_ids: Vec<Uuid>,
+}
+
 struct ActiveRecording {
     session: Session,
     video_path: PathBuf,
@@ -145,6 +169,7 @@ struct EngineInner {
     backend: Arc<dyn CaptureBackend>,
     voxtray: VoxTrayClient,
     voxtray_auto_link: AtomicBool,
+    extraction_config: RwLock<ExtractionConfig>,
     active: Mutex<Option<ActiveRecording>>,
     latest_frame: RwLock<Option<LiveFrame>>,
     last_recording_video: RwLock<Option<PathBuf>>,
@@ -168,6 +193,7 @@ impl FrameTrayEngine {
         let ffmpeg_bin = ffmpeg::resolve_ffmpeg_bin(config.capture.ffmpeg_path.as_deref());
         let voxtray = VoxTrayClient::new(config.voxtray.clone());
         let auto_link = config.voxtray.auto_link_meetings;
+        let extraction_config = config.extraction.clone();
 
         Self {
             inner: Arc::new(EngineInner {
@@ -178,6 +204,7 @@ impl FrameTrayEngine {
                 backend,
                 voxtray,
                 voxtray_auto_link: AtomicBool::new(auto_link),
+                extraction_config: RwLock::new(extraction_config),
                 active: Mutex::new(None),
                 latest_frame: RwLock::new(None),
                 last_recording_video: RwLock::new(None),
@@ -188,6 +215,75 @@ impl FrameTrayEngine {
 
     pub fn config(&self) -> &AppConfig {
         &self.inner.config
+    }
+
+    /// Return the current live default extraction config (reflecting runtime updates).
+    pub async fn extraction_config(&self) -> ExtractionConfig {
+        self.inner.extraction_config.read().await.clone()
+    }
+
+    /// Hot-update default extraction settings without restarting the daemon.
+    pub async fn update_extraction_config(
+        &self,
+        patch: ExtractionConfigPatch,
+    ) -> ExtractionConfig {
+        let mut cfg = self.inner.extraction_config.write().await;
+        if let Some(v) = patch.mode {
+            cfg.mode = v;
+        }
+        if let Some(v) = patch.preset {
+            cfg.preset = v;
+        }
+        if let Some(v) = patch.format {
+            cfg.format = v;
+        }
+        if let Some(v) = patch.scene_threshold {
+            cfg.scene_threshold = v.clamp(0.01, 0.90);
+        }
+        if let Some(v) = patch.heartbeat_sec {
+            cfg.heartbeat_sec = v.max(1.0);
+        }
+        if let Some(v) = patch.dedup_enabled {
+            cfg.dedup_enabled = v;
+        }
+        if let Some(v) = patch.dedup_max_hamming {
+            cfg.dedup_max_hamming = v.min(64);
+        }
+        if let Some(v) = patch.default_fps {
+            cfg.default_fps = v.clamp(0.05, 30.0);
+        }
+        if let Some(v) = patch.max_frames {
+            cfg.max_frames = v.clamp(1, 2000);
+        }
+        cfg.clone()
+    }
+
+    /// Collect frames and events recorded in the last `minutes` minutes.
+    pub async fn recent_context(&self, minutes: u32, max_frames: usize) -> Result<RecentContext> {
+        let minutes = minutes.clamp(1, 24 * 60);
+        let since = Utc::now() - chrono::Duration::minutes(i64::from(minutes));
+        let frame_limit = max_frames.clamp(1, 200);
+        let frames = self.inner.storage.list_recent_frames(since, frame_limit)?;
+        let events = self.inner.storage.list_recent_events(since, 200)?;
+
+        let mut session_ids: Vec<Uuid> = Vec::new();
+        for sid in frames
+            .iter()
+            .map(|f| f.session_id)
+            .chain(events.iter().map(|e| e.session_id))
+        {
+            if !session_ids.contains(&sid) {
+                session_ids.push(sid);
+            }
+        }
+
+        Ok(RecentContext {
+            minutes,
+            since,
+            frames,
+            events,
+            session_ids,
+        })
     }
 
     pub fn storage(&self) -> &Storage {
@@ -312,8 +408,9 @@ impl FrameTrayEngine {
         &self,
         req: CaptureScreenshotRequest,
     ) -> Result<CapturedScreenshot> {
-        let preset = req.preset.unwrap_or(self.inner.config.extraction.preset);
-        let format = req.format.unwrap_or(self.inner.config.extraction.format);
+        let defaults = self.extraction_config().await;
+        let preset = req.preset.unwrap_or(defaults.preset);
+        let format = req.format.unwrap_or(defaults.format);
 
         let raw_jpeg = self
             .inner
@@ -464,18 +561,19 @@ impl FrameTrayEngine {
             .map(|i| i.selected_encoder)
             .unwrap_or_else(|| "libx264".to_string());
 
+        let defaults = self.extraction_config().await;
         let opts = req.extraction.unwrap_or_else(|| ExtractionOptions {
-            mode: self.inner.config.extraction.mode,
-            preset: self.inner.config.extraction.preset,
-            format: self.inner.config.extraction.format,
-            scene_threshold: self.inner.config.extraction.scene_threshold,
-            heartbeat_sec: self.inner.config.extraction.heartbeat_sec,
-            fps: self.inner.config.extraction.default_fps,
+            mode: defaults.mode,
+            preset: defaults.preset,
+            format: defaults.format,
+            scene_threshold: defaults.scene_threshold,
+            heartbeat_sec: defaults.heartbeat_sec,
+            fps: defaults.default_fps,
             start_sec: None,
             end_sec: None,
-            max_frames: self.inner.config.extraction.max_frames,
-            dedup_enabled: self.inner.config.extraction.dedup_enabled,
-            dedup_max_hamming: self.inner.config.extraction.dedup_max_hamming,
+            max_frames: defaults.max_frames,
+            dedup_enabled: defaults.dedup_enabled,
+            dedup_max_hamming: defaults.dedup_max_hamming,
             contact_sheet: None,
         });
 
@@ -1023,24 +1121,25 @@ impl FrameTrayEngine {
         });
 
         let start_sec = total_duration.map(|d| (d - secs as f64).max(0.0));
+        let defaults = self.extraction_config().await;
         let fps = if secs <= 2 {
             1.0
         } else {
-            self.inner.config.extraction.default_fps.max(0.5)
+            defaults.default_fps.max(0.5)
         };
 
         let opts = ExtractionOptions {
             mode: ExtractionMode::Range,
-            preset: self.inner.config.extraction.preset,
-            format: self.inner.config.extraction.format,
-            scene_threshold: self.inner.config.extraction.scene_threshold,
-            heartbeat_sec: self.inner.config.extraction.heartbeat_sec,
+            preset: defaults.preset,
+            format: defaults.format,
+            scene_threshold: defaults.scene_threshold,
+            heartbeat_sec: defaults.heartbeat_sec,
             fps,
             start_sec,
             end_sec: total_duration,
-            max_frames: self.inner.config.extraction.max_frames,
-            dedup_enabled: self.inner.config.extraction.dedup_enabled,
-            dedup_max_hamming: self.inner.config.extraction.dedup_max_hamming,
+            max_frames: defaults.max_frames,
+            dedup_enabled: defaults.dedup_enabled,
+            dedup_max_hamming: defaults.dedup_max_hamming,
             contact_sheet: None,
         };
 

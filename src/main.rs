@@ -48,6 +48,10 @@ enum Commands {
         /// Use FFmpeg lavfi synthetic test source instead of OS screen capture.
         #[arg(long, default_value_t = false)]
         synthetic: bool,
+
+        /// Immediately start recording on startup.
+        #[arg(long, default_value_t = false)]
+        auto_record: bool,
     },
 
     /// Run an MCP JSON-RPC 2.0 server over stdio (either bridging to a running daemon or standalone).
@@ -57,8 +61,12 @@ enum Commands {
         standalone: bool,
 
         /// Daemon MCP endpoint URL when running in bridge mode (defaults to http://<host>:<port>/mcp).
-        #[arg(long)]
+        #[arg(long, env = "FRAMETRAY_URL")]
         url: Option<String>,
+
+        /// Optional Bearer token when bridging (defaults to config/FRAMETRAY_API_KEY).
+        #[arg(long, env = "FRAMETRAY_API_KEY")]
+        api_key: Option<String>,
 
         /// Use FFmpeg lavfi synthetic test source in standalone mode.
         #[arg(long, default_value_t = false)]
@@ -280,6 +288,7 @@ fn main() -> Result<()> {
         host: None,
         port: None,
         synthetic: false,
+        auto_record: false,
     });
 
     match command {
@@ -288,6 +297,7 @@ fn main() -> Result<()> {
             host,
             port,
             synthetic,
+            auto_record,
         } => {
             if let Some(h) = host {
                 cfg.server.host = h;
@@ -298,15 +308,23 @@ fn main() -> Result<()> {
             let engine = build_engine(cfg, synthetic)?;
             if cfg!(feature = "tray") && !headless {
                 // Run the native tray loop directly on the main thread (required by tao on macOS/Linux).
-                frametray::tray::run_tray(engine)?;
+                frametray::tray::run_tray_with_auto_record(engine, auto_record)?;
             } else {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(frametray::api::serve(engine))?;
+                rt.block_on(async move {
+                    if auto_record {
+                        let _ = engine
+                            .start_recording(frametray::engine::StartRecordingRequest::default())
+                            .await?;
+                    }
+                    frametray::api::serve(engine).await
+                })?;
             }
         }
         Commands::Mcp {
             standalone,
             url,
+            api_key,
             synthetic,
         } => {
             let rt = tokio::runtime::Runtime::new()?;
@@ -318,11 +336,8 @@ fn main() -> Result<()> {
                     let target_url = url.unwrap_or_else(|| {
                         format!("http://{}:{}/mcp", cfg.server.host, cfg.server.port)
                     });
-                    frametray::mcp::run_stdio_bridge(
-                        &target_url,
-                        cfg.server.auth_token.as_deref(),
-                    )
-                    .await
+                    let token = api_key.or(cfg.server.auth_token);
+                    frametray::mcp::run_stdio_bridge(&target_url, token.as_deref()).await
                 }
             })?;
         }
