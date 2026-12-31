@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Local runtime data, SQLite databases, captures & extracted frames
+*.db
+*.db-shm
+*.db-wal
+*.mkv
+*.mp4
+*.webp
+*.png
+*.jpg
+*.jpeg
+.frametray/
+
+# Local secrets & user config overrides
+config.toml
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

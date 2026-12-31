@@ -1,0 +1,2295 @@
+//! Native JSON-RPC 2.0 MCP server mirroring VoxTray's dual-transport design.
+//!
+//! Supports:
+//! - Streamable HTTP (`POST /mcp`, `GET /mcp` SSE resource-update notifications, `DELETE /mcp`)
+//! - Standalone stdio (`run_stdio_standalone`) driving `FrameTrayEngine` directly
+//! - Stdio-to-HTTP bridge (`run_stdio_bridge`) proxying stdin JSON-RPC lines to a running daemon
+
+use anyhow::{Context, Result};
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use chrono::Utc;
+use futures_util::stream::{self, Stream};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::engine::{CaptureScreenshotRequest, FrameTrayEngine, StartRecordingRequest};
+use crate::models::{
+    CaptureTarget, DaemonEvent, ExtractionOptions, FrameFormat, FramePreset, SessionStatus,
+    WebhookRecord,
+};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const DEFAULT_MAX_INLINE_FRAMES: usize = 6;
+pub const HARD_MAX_INLINE_FRAMES: usize = 20;
+
+const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
+
+// JSON-RPC 2.0 standard error codes
+const ERR_PARSE: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_INTERNAL: i64 = -32603;
+const ERR_BRIDGE: i64 = -32000;
+const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// Shared state for MCP HTTP/SSE and stdio transports.
+#[derive(Clone)]
+pub struct McpState {
+    engine: FrameTrayEngine,
+    /// Global subscriptions for stateless clients that omit `Mcp-Session-Id`.
+    global_subscriptions: Arc<RwLock<HashSet<String>>>,
+    /// Per-session subscriptions keyed by `Mcp-Session-Id`.
+    session_subscriptions: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    /// Reusable HTTP client for webhook test dispatches.
+    http: reqwest::Client,
+}
+
+impl McpState {
+    pub fn new(engine: FrameTrayEngine) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            engine,
+            global_subscriptions: Arc::new(RwLock::new(HashSet::new())),
+            session_subscriptions: Arc::new(RwLock::new(HashMap::new())),
+            http,
+        }
+    }
+
+    pub fn engine(&self) -> &FrameTrayEngine {
+        &self.engine
+    }
+
+    async fn subscribe(&self, session_id: Option<&str>, uri: String) {
+        if let Some(sid) = session_id {
+            let mut sessions = self.session_subscriptions.write().await;
+            sessions.entry(sid.to_string()).or_default().insert(uri);
+        } else {
+            self.global_subscriptions.write().await.insert(uri);
+        }
+    }
+
+    async fn unsubscribe(&self, session_id: Option<&str>, uri: &str) {
+        if let Some(sid) = session_id {
+            let mut sessions = self.session_subscriptions.write().await;
+            if let Some(set) = sessions.get_mut(sid) {
+                set.remove(uri);
+            }
+        } else {
+            self.global_subscriptions.write().await.remove(uri);
+        }
+    }
+
+    async fn remove_session(&self, session_id: &str) {
+        self.session_subscriptions.write().await.remove(session_id);
+    }
+
+    async fn is_subscribed(&self, session_id: Option<&str>, uri: &str) -> bool {
+        if let Some(sid) = session_id {
+            let sessions = self.session_subscriptions.read().await;
+            if sessions.get(sid).is_some_and(|set| set.contains(uri)) {
+                return true;
+            }
+        }
+        self.global_subscriptions.read().await.contains(uri)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Value>,
+}
+
+impl JsonRpcResponse {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// Build the Axum router implementing Streamable HTTP MCP at `/mcp`.
+pub fn mcp_router(engine: FrameTrayEngine) -> Router {
+    let state = McpState::new(engine);
+    Router::new()
+        .route(
+            "/mcp",
+            post(http_post_handler)
+                .get(sse_handler)
+                .delete(http_delete_handler),
+        )
+        .with_state(state)
+}
+
+async fn http_post_handler(
+    State(state): State<McpState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let incoming_sid = headers
+        .get(HEADER_MCP_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let parsed: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let resp = JsonRpcResponse::err(Value::Null, ERR_PARSE, format!("invalid JSON: {e}"));
+            return (StatusCode::OK, Json(resp)).into_response();
+        }
+    };
+
+    let is_init = parsed
+        .get("method")
+        .and_then(|m| m.as_str())
+        .is_some_and(|m| m == "initialize");
+    let effective_sid = if is_init && incoming_sid.is_none() {
+        Some(Uuid::new_v4().to_string())
+    } else {
+        incoming_sid
+    };
+
+    let mut out = match dispatch_value(&state, effective_sid.as_deref(), parsed).await {
+        Some(value) => (StatusCode::OK, Json(value)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    };
+
+    if let Some(sid) = effective_sid {
+        if let Ok(hv) = HeaderValue::from_str(&sid) {
+            out.headers_mut().insert(HEADER_MCP_SESSION_ID, hv);
+        }
+    }
+    out
+}
+
+async fn http_delete_handler(State(state): State<McpState>, headers: HeaderMap) -> Response {
+    if let Some(sid) = headers
+        .get(HEADER_MCP_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state.remove_session(sid).await;
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn sse_handler(
+    State(state): State<McpState>,
+    headers: HeaderMap,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let session_id = headers
+        .get(HEADER_MCP_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let rx = state.engine().bus().subscribe();
+    let stream = stream::unfold(
+        (rx, state, session_id, std::collections::VecDeque::<Event>::new()),
+        |(mut rx, state, session_id, mut pending)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    return Some((Ok(ev), (rx, state, session_id, pending)));
+                }
+                match rx.recv().await {
+                    Ok(daemon_event) => {
+                        for uri in event_resource_uris(&daemon_event) {
+                            if state.is_subscribed(session_id.as_deref(), &uri).await {
+                                let payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/resources/updated",
+                                    "params": { "uri": uri },
+                                });
+                                pending.push_back(Event::default().event("message").data(payload.to_string()));
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+/// Run the MCP server directly over stdin/stdout without needing a running HTTP daemon.
+pub async fn run_stdio_standalone(engine: FrameTrayEngine) -> Result<()> {
+    let state = McpState::new(engine);
+    let session_id = Uuid::new_v4().to_string();
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = lines.next_line().await.context("failed reading stdin")? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = serde_json::to_value(JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_PARSE,
+                    format!("invalid JSON: {e}"),
+                ))?;
+                write_json_line(&mut stdout, &resp).await?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = dispatch_value(&state, Some(&session_id), parsed).await {
+            write_json_line(&mut stdout, &resp).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Proxy JSON-RPC lines from stdin to a running FrameTray daemon's `POST <url>` endpoint.
+pub async fn run_stdio_bridge(url: &str, auth_token: Option<&str>) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("failed to build HTTP client for MCP stdio bridge")?;
+
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let mut stdout = tokio::io::stdout();
+    let mut session_id: Option<String> = None;
+
+    while let Some(line) = lines.next_line().await.context("failed reading stdin")? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req_id = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("id").cloned());
+
+        let mut req = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(trimmed.to_string());
+
+        if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
+            req = req.bearer_auth(token);
+        }
+        if let Some(sid) = session_id.as_deref() {
+            req = req.header(HEADER_MCP_SESSION_ID, sid);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                if let Some(new_sid) = resp
+                    .headers()
+                    .get(HEADER_MCP_SESSION_ID)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    session_id = Some(new_sid.to_string());
+                }
+
+                let status = resp.status();
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                let body = resp.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::ACCEPTED || body.trim().is_empty() {
+                    continue;
+                }
+
+                if content_type.contains("text/event-stream") {
+                    for sse_line in body.lines() {
+                        if let Some(data) = sse_line.strip_prefix("data:") {
+                            let data = data.trim();
+                            if !data.is_empty() {
+                                stdout.write_all(data.as_bytes()).await?;
+                                stdout.write_all(b"\n").await?;
+                                stdout.flush().await?;
+                            }
+                        }
+                    }
+                } else if let Ok(json_val) = serde_json::from_str::<Value>(&body) {
+                    write_json_line(&mut stdout, &json_val).await?;
+                } else if let Some(id) = req_id {
+                    let err = serde_json::to_value(JsonRpcResponse::err(
+                        id,
+                        ERR_BRIDGE,
+                        format!("upstream HTTP {status}: {}", body.trim()),
+                    ))?;
+                    write_json_line(&mut stdout, &err).await?;
+                }
+            }
+            Err(e) => {
+                if let Some(id) = req_id {
+                    let err = serde_json::to_value(JsonRpcResponse::err(
+                        id,
+                        ERR_BRIDGE,
+                        format!("failed to reach FrameTray MCP endpoint {url}: {e}"),
+                    ))?;
+                    write_json_line(&mut stdout, &err).await?;
+                } else {
+                    tracing::warn!("MCP stdio bridge request failed: {e}");
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_json_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
+    let encoded = serde_json::to_vec(value)?;
+    writer.write_all(&encoded).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Dispatch a single JSON-RPC request object or a batch array.
+/// Returns `None` for notifications (or batches containing only notifications).
+pub async fn dispatch_value(
+    state: &McpState,
+    session_id: Option<&str>,
+    value: Value,
+) -> Option<Value> {
+    match value {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(
+                    serde_json::to_value(JsonRpcResponse::err(
+                        Value::Null,
+                        ERR_INVALID_REQUEST,
+                        "empty JSON-RPC batch",
+                    ))
+                    .unwrap_or(Value::Null),
+                );
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(resp) = dispatch_single(state, session_id, item).await {
+                    responses.push(resp);
+                }
+            }
+            if responses.is_empty() {
+                None
+            } else {
+                Some(Value::Array(responses))
+            }
+        }
+        other => dispatch_single(state, session_id, other).await,
+    }
+}
+
+async fn dispatch_single(
+    state: &McpState,
+    session_id: Option<&str>,
+    raw: Value,
+) -> Option<Value> {
+    let req: JsonRpcRequest = match serde_json::from_value(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(
+                serde_json::to_value(JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    format!("invalid JSON-RPC request: {e}"),
+                ))
+                .unwrap_or(Value::Null),
+            );
+        }
+    };
+
+    // Notifications have no `id` and MUST NOT produce a response.
+    let id = match req.id {
+        Some(id) => id,
+        None => {
+            if req.method == "notifications/initialized" || req.method == "notifications/cancelled" {
+                return None;
+            }
+            return None;
+        }
+    };
+
+    let resp = match req.method.as_str() {
+        "initialize" => JsonRpcResponse::ok(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": true, "listChanged": false },
+                    "prompts": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "frametray",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+        "notifications/initialized" => return None,
+        "ping" => JsonRpcResponse::ok(id, json!({})),
+        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tools_call(state, id, &req.params).await,
+        "resources/list" => JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() })),
+        "resources/templates/list" => {
+            JsonRpcResponse::ok(id, json!({ "resourceTemplates": resource_templates() }))
+        }
+        "resources/read" => handle_resources_read(state, id, &req.params).await,
+        "resources/subscribe" => match req.params.get("uri").and_then(|v| v.as_str()) {
+            Some(uri) if !uri.trim().is_empty() => {
+                state.subscribe(session_id, uri.trim().to_string()).await;
+                JsonRpcResponse::ok(id, json!({}))
+            }
+            _ => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing required string param `uri`"),
+        },
+        "resources/unsubscribe" => match req.params.get("uri").and_then(|v| v.as_str()) {
+            Some(uri) if !uri.trim().is_empty() => {
+                state.unsubscribe(session_id, uri.trim()).await;
+                JsonRpcResponse::ok(id, json!({}))
+            }
+            _ => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing required string param `uri`"),
+        },
+        "prompts/list" => JsonRpcResponse::ok(id, json!({ "prompts": prompt_definitions() })),
+        "prompts/get" => handle_prompts_get(id, &req.params),
+        unknown => JsonRpcResponse::err(
+            id,
+            ERR_METHOD_NOT_FOUND,
+            format!("method not found: {unknown}"),
+        ),
+    };
+
+    Some(serde_json::to_value(resp).unwrap_or(Value::Null))
+}
+
+fn event_resource_uris(event: &DaemonEvent) -> Vec<String> {
+    match event {
+        DaemonEvent::FrameCaptured { session_id, .. } => {
+            let mut uris = vec![
+                "frametray://frame/latest".to_string(),
+                "frametray://live/stream".to_string(),
+            ];
+            if let Some(sid) = session_id {
+                uris.push(format!("frametray://sessions/{sid}/manifest"));
+            }
+            uris
+        }
+        DaemonEvent::SessionStarted { session_id, .. }
+        | DaemonEvent::SessionStateChanged { session_id, .. }
+        | DaemonEvent::SessionEnded { session_id, .. } => vec![
+            "frametray://status".to_string(),
+            "frametray://sessions".to_string(),
+            format!("frametray://sessions/{session_id}/manifest"),
+        ],
+        DaemonEvent::ExtractionCompleted { session_id, .. } => vec![
+            "frametray://sessions".to_string(),
+            format!("frametray://sessions/{session_id}/manifest"),
+        ],
+        DaemonEvent::BookmarkAdded { session_id, .. }
+        | DaemonEvent::TranscriptCue { session_id, .. } => {
+            vec![format!("frametray://sessions/{session_id}/events")]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tools (15 total)
+// ---------------------------------------------------------------------------
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "frametray_status",
+            "description": "Get FrameTray daemon status including active session, FFmpeg info, backend, disk usage, and VoxTray pairing state.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "frametray_list_targets",
+            "description": "List available capture displays, windows, OS backend, and screen-recording permission status.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "frametray_capture_screenshot",
+            "description": "Capture a screenshot from a display, window, region, or primary display and return it as an inline base64 image block plus metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object", "description": "Optional CaptureTarget ({kind: primary_display|display|window|region|video_file, ...})." },
+                    "preset": { "type": "string", "enum": ["compact", "balanced", "crisp"] },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"] },
+                    "save_to_session": { "type": "string", "description": "Optional session UUID to attach the screenshot to." }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_start_recording",
+            "description": "Start a single-capture dual-branch screen recording (.mkv + live deduped frames), optionally linking a VoxTray audio session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "target": { "type": "object" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "extraction": { "type": "object" },
+                    "link_voxtray": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_stop_recording",
+            "description": "Gracefully stop the active recording, finalize manifest.json, and optionally build tiled contact sheets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "build_contact_sheet": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_pause_recording",
+            "description": "Pause the active screen recording and mirror pause to VoxTray when linked.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "frametray_resume_recording",
+            "description": "Resume a paused screen recording and mirror resume to VoxTray when linked.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": "frametray_save_clip_buffer",
+            "description": "Save the last N seconds from the active recording (or most recent video) as a new frame-extracted clip session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "last_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_extract_frames",
+            "description": "Extract deduped frames (and optional contact sheets) from a local video file using FFmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["video_path"],
+                "properties": {
+                    "video_path": { "type": "string" },
+                    "title": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "extraction": { "type": "object" },
+                    "mode": { "type": "string", "enum": ["hybrid", "scene", "fps", "range"] },
+                    "preset": { "type": "string", "enum": ["compact", "balanced", "crisp"] },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"] },
+                    "scene_threshold": { "type": "number" },
+                    "heartbeat_sec": { "type": "number" },
+                    "fps": { "type": "number" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 2000 },
+                    "dedup_enabled": { "type": "boolean" },
+                    "dedup_max_hamming": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "contact_sheet": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Optional [cols, rows] grid, e.g. [3, 3]."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_list_sessions",
+            "description": "List recorded and extracted sessions with optional search query, tag, status, and limit filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "status": { "type": "string", "enum": ["recording", "paused", "processing", "completed", "failed"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_get_session_frames",
+            "description": "Retrieve session frame metadata and optionally inline base64 images (max_inline defaults to 6, capped at 20).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "inline_images": { "type": "boolean", "default": false },
+                    "max_inline": { "type": "integer", "minimum": 0, "maximum": 20, "default": 6 },
+                    "start_index": { "type": "integer", "minimum": 0 },
+                    "end_index": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_get_live_frame",
+            "description": "Return the latest live frame. Pass only_if_changed=true with last_hash to receive { unchanged: true, dhash } without image bytes when unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "only_if_changed": { "type": "boolean", "default": false },
+                    "last_hash": { "type": "string", "description": "Previous 16-char hex perceptual dHash." },
+                    "include_image": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_get_meeting_bundle",
+            "description": "Return a combined meeting bundle: session metadata, extracted frames, contact sheets, timeline events, and linked VoxTray transcript.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "inline_images": { "type": "boolean", "default": false },
+                    "max_inline": { "type": "integer", "minimum": 0, "maximum": 20, "default": 6 }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_annotate_session",
+            "description": "Append a timestamped bookmark annotation to a session timeline.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "text"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "timestamp_sec": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "name": "frametray_manage_webhooks",
+            "description": "Manage HMAC-SHA256 push webhooks (actions: list, create, delete, test).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "delete", "test"] },
+                    "id": { "type": "string" },
+                    "url": { "type": "string" },
+                    "events": { "type": "array", "items": { "type": "string" } },
+                    "secret": { "type": "string" },
+                    "enabled": { "type": "boolean", "default": true }
+                }
+            }
+        }),
+    ]
+}
+
+fn tool_text_result(payload: &Value) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string())
+            }
+        ],
+        "isError": false
+    })
+}
+
+fn tool_error_result(message: impl Into<String>) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message.into()
+            }
+        ],
+        "isError": true
+    })
+}
+
+async fn handle_tools_call(state: &McpState, id: Value, params: &Value) -> JsonRpcResponse {
+    let name = match params.get("name").and_then(|v| v.as_str()) {
+        Some(n) => n,
+        None => {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing required param `name`")
+        }
+    };
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let result = match name {
+        "frametray_status" => call_status(state).await,
+        "frametray_list_targets" => call_list_targets(state).await,
+        "frametray_capture_screenshot" => call_capture_screenshot(state, &args).await,
+        "frametray_start_recording" => call_start_recording(state, &args).await,
+        "frametray_stop_recording" => call_stop_recording(state, &args).await,
+        "frametray_pause_recording" => call_pause_recording(state).await,
+        "frametray_resume_recording" => call_resume_recording(state).await,
+        "frametray_save_clip_buffer" => call_save_clip_buffer(state, &args).await,
+        "frametray_extract_frames" => call_extract_frames(state, &args).await,
+        "frametray_list_sessions" => call_list_sessions(state, &args),
+        "frametray_get_session_frames" => call_get_session_frames(state, &args),
+        "frametray_get_live_frame" => call_get_live_frame(state, &args).await,
+        "frametray_get_meeting_bundle" => call_get_meeting_bundle(state, &args).await,
+        "frametray_annotate_session" => call_annotate_session(state, &args).await,
+        "frametray_manage_webhooks" => call_manage_webhooks(state, &args).await,
+        unknown => {
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                format!("unknown tool: {unknown}"),
+            );
+        }
+    };
+
+    match result {
+        Ok(value) => JsonRpcResponse::ok(id, value),
+        Err(e) => JsonRpcResponse::ok(id, tool_error_result(format!("{e:#}"))),
+    }
+}
+
+async fn call_status(state: &McpState) -> Result<Value> {
+    let status = state.engine().status().await?;
+    Ok(tool_text_result(&serde_json::to_value(status)?))
+}
+
+async fn call_list_targets(state: &McpState) -> Result<Value> {
+    let inventory = state.engine().list_targets().await?;
+    Ok(tool_text_result(&serde_json::to_value(inventory)?))
+}
+
+async fn call_capture_screenshot(state: &McpState, args: &Value) -> Result<Value> {
+    let target: CaptureTarget = match args.get("target") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).context("invalid `target` object")?
+        }
+        _ => CaptureTarget::PrimaryDisplay,
+    };
+    let preset: Option<FramePreset> = match args.get("preset") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `preset`")?)
+        }
+        _ => None,
+    };
+    let format: Option<FrameFormat> = match args.get("format") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `format`")?)
+        }
+        _ => None,
+    };
+    let save_to_session = match args.get("save_to_session").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(Uuid::parse_str(raw.trim()).context("invalid `save_to_session` UUID")?)
+        }
+        _ => None,
+    };
+
+    let shot = state
+        .engine()
+        .capture_screenshot(CaptureScreenshotRequest {
+            target,
+            preset,
+            format,
+            save_to_session,
+        })
+        .await?;
+
+    let meta = json!({
+        "session_id": shot.session_id,
+        "timestamp_sec": shot.timestamp_sec,
+        "width": shot.width,
+        "height": shot.height,
+        "dhash": shot.dhash,
+        "mime_type": shot.mime_type,
+        "file_path": shot.file_path,
+        "bytes_len": shot.bytes.len(),
+    });
+
+    Ok(json!({
+        "content": [
+            {
+                "type": "image",
+                "data": BASE64.encode(&shot.bytes),
+                "mimeType": shot.mime_type
+            },
+            {
+                "type": "text",
+                "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+            }
+        ],
+        "isError": false
+    }))
+}
+
+async fn call_start_recording(state: &McpState, args: &Value) -> Result<Value> {
+    let target: CaptureTarget = match args.get("target") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).context("invalid `target` object")?
+        }
+        _ => CaptureTarget::PrimaryDisplay,
+    };
+    let tags: Vec<String> = match args.get("tags") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).context("invalid `tags`")?,
+        _ => Vec::new(),
+    };
+    let extraction: Option<ExtractionOptions> = match args.get("extraction") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `extraction` options")?)
+        }
+        _ => None,
+    };
+
+    let session = state
+        .engine()
+        .start_recording(StartRecordingRequest {
+            title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+            target,
+            tags,
+            fps: args.get("fps").and_then(|v| v.as_u64()).map(|n| n as u32),
+            extraction,
+            link_voxtray: args.get("link_voxtray").and_then(|v| v.as_bool()),
+        })
+        .await?;
+
+    Ok(tool_text_result(&serde_json::to_value(session)?))
+}
+
+async fn call_stop_recording(state: &McpState, args: &Value) -> Result<Value> {
+    let build_contact_sheet = args
+        .get("build_contact_sheet")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let session = state.engine().stop_recording(build_contact_sheet).await?;
+    Ok(tool_text_result(&serde_json::to_value(session)?))
+}
+
+async fn call_pause_recording(state: &McpState) -> Result<Value> {
+    let session = state.engine().pause_recording().await?;
+    Ok(tool_text_result(&serde_json::to_value(session)?))
+}
+
+async fn call_resume_recording(state: &McpState) -> Result<Value> {
+    let session = state.engine().resume_recording().await?;
+    Ok(tool_text_result(&serde_json::to_value(session)?))
+}
+
+async fn call_save_clip_buffer(state: &McpState, args: &Value) -> Result<Value> {
+    let default_sec = state.engine().config().capture.rolling_buffer_sec.max(1);
+    let last_seconds = args
+        .get("last_seconds")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 3600) as u32)
+        .unwrap_or(default_sec);
+    let result = state.engine().save_clip_buffer(last_seconds).await?;
+    Ok(tool_text_result(&serde_json::to_value(result)?))
+}
+
+async fn call_extract_frames(state: &McpState, args: &Value) -> Result<Value> {
+    let video_path = args
+        .get("video_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("missing required string argument `video_path`")?;
+
+    let title = args.get("title").and_then(|v| v.as_str()).map(str::to_string);
+    let tags: Vec<String> = match args.get("tags") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).context("invalid `tags`")?,
+        _ => Vec::new(),
+    };
+
+    let mut opts: ExtractionOptions = match args.get("extraction") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).context("invalid `extraction` options")?
+        }
+        _ => ExtractionOptions::default(),
+    };
+
+    if let Some(v) = args.get("mode").filter(|v| !v.is_null()) {
+        opts.mode = serde_json::from_value(v.clone()).context("invalid `mode`")?;
+    }
+    if let Some(v) = args.get("preset").filter(|v| !v.is_null()) {
+        opts.preset = serde_json::from_value(v.clone()).context("invalid `preset`")?;
+    }
+    if let Some(v) = args.get("format").filter(|v| !v.is_null()) {
+        opts.format = serde_json::from_value(v.clone()).context("invalid `format`")?;
+    }
+    if let Some(v) = args.get("scene_threshold").and_then(|v| v.as_f64()) {
+        opts.scene_threshold = v as f32;
+    }
+    if let Some(v) = args.get("heartbeat_sec").and_then(|v| v.as_f64()) {
+        opts.heartbeat_sec = v as f32;
+    }
+    if let Some(v) = args.get("fps").and_then(|v| v.as_f64()) {
+        opts.fps = v as f32;
+    }
+    if let Some(v) = args.get("start_sec").and_then(|v| v.as_f64()) {
+        opts.start_sec = Some(v);
+    }
+    if let Some(v) = args.get("end_sec").and_then(|v| v.as_f64()) {
+        opts.end_sec = Some(v);
+    }
+    if let Some(v) = args.get("max_frames").and_then(|v| v.as_u64()) {
+        opts.max_frames = (v as usize).clamp(1, 2000);
+    }
+    if let Some(v) = args.get("dedup_enabled").and_then(|v| v.as_bool()) {
+        opts.dedup_enabled = v;
+    }
+    if let Some(v) = args.get("dedup_max_hamming").and_then(|v| v.as_u64()) {
+        opts.dedup_max_hamming = (v as u32).min(64);
+    }
+    if let Some(arr) = args.get("contact_sheet").and_then(|v| v.as_array()) {
+        if arr.len() == 2 {
+            let cols = arr[0].as_u64().context("contact_sheet[0] must be integer")? as u32;
+            let rows = arr[1].as_u64().context("contact_sheet[1] must be integer")? as u32;
+            opts.contact_sheet = Some((cols.max(1), rows.max(1)));
+        }
+    }
+
+    let result = state
+        .engine()
+        .extract_video(Path::new(video_path), title, tags, opts)
+        .await?;
+    Ok(tool_text_result(&serde_json::to_value(result)?))
+}
+
+fn call_list_sessions(state: &McpState, args: &Value) -> Result<Value> {
+    let query = args.get("q").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let tag = args.get("tag").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let status = match args.get("status").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_session_status(raw.trim())?),
+        _ => None,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 500) as usize)
+        .unwrap_or(50);
+
+    let sessions = state
+        .engine()
+        .storage()
+        .list_sessions_filtered(query, tag, status, limit)?;
+    Ok(tool_text_result(&json!({
+        "count": sessions.len(),
+        "sessions": sessions
+    })))
+}
+
+fn resolve_max_inline(raw: Option<u64>) -> usize {
+    raw.map(|n| n as usize)
+        .unwrap_or(DEFAULT_MAX_INLINE_FRAMES)
+        .min(HARD_MAX_INLINE_FRAMES)
+}
+
+fn call_get_session_frames(state: &McpState, args: &Value) -> Result<Value> {
+    let session_id = parse_required_uuid(args, "session_id")?;
+    let inline_images = args
+        .get("inline_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_inline = resolve_max_inline(args.get("max_inline").and_then(|v| v.as_u64()));
+    let start_index = args.get("start_index").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let end_index = args.get("end_index").and_then(|v| v.as_u64()).map(|n| n as usize);
+
+    let storage = state.engine().storage();
+    let session = storage
+        .get_session(session_id)?
+        .with_context(|| format!("session not found: {session_id}"))?;
+    let all_frames = storage.list_frames(session_id)?;
+    let total_frames = all_frames.len();
+
+    let filtered: Vec<_> = all_frames
+        .into_iter()
+        .filter(|f| start_index.is_none_or(|s| f.index >= s))
+        .filter(|f| end_index.is_none_or(|e| f.index <= e))
+        .collect();
+
+    let session_dir = storage.session_dir(session_id);
+    let mut image_blocks = Vec::new();
+    let mut inline_skipped = 0usize;
+
+    if inline_images {
+        for frame in filtered.iter().take(max_inline) {
+            match read_safe_artifact(&session_dir, "frames", &frame.file_path) {
+                Ok((bytes, mime)) => {
+                    image_blocks.push(json!({
+                        "type": "image",
+                        "data": BASE64.encode(bytes),
+                        "mimeType": mime
+                    }));
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        frame_index = frame.index,
+                        error = %e,
+                        "skipping unreadable inline frame"
+                    );
+                    inline_skipped += 1;
+                }
+            }
+        }
+    }
+
+    let summary = json!({
+        "session_id": session.id,
+        "title": session.title,
+        "status": session.status,
+        "total_frames": total_frames,
+        "returned_frames": filtered.len(),
+        "inline_images_requested": inline_images,
+        "max_inline_applied": max_inline,
+        "inline_count": image_blocks.len(),
+        "inline_skipped": inline_skipped,
+        "frames": filtered,
+    });
+
+    let mut content = Vec::with_capacity(1 + image_blocks.len());
+    content.push(json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string())
+    }));
+    content.extend(image_blocks);
+
+    Ok(json!({
+        "content": content,
+        "isError": false
+    }))
+}
+
+async fn call_get_live_frame(state: &McpState, args: &Value) -> Result<Value> {
+    let only_if_changed = args
+        .get("only_if_changed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let last_hash = args
+        .get("last_hash")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_image = args
+        .get("include_image")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let frame = match state.engine().get_live_frame().await {
+        Some(f) => f,
+        None => {
+            return Ok(tool_text_result(&json!({
+                "available": false,
+                "unchanged": false,
+                "message": "no live frame captured yet"
+            })));
+        }
+    };
+
+    if only_if_changed && last_hash.is_some_and(|h| h.eq_ignore_ascii_case(&frame.dhash)) {
+        return Ok(tool_text_result(&json!({
+            "unchanged": true,
+            "dhash": frame.dhash,
+            "session_id": frame.session_id,
+            "index": frame.index,
+            "timestamp_sec": frame.timestamp_sec
+        })));
+    }
+
+    let meta = json!({
+        "available": true,
+        "unchanged": false,
+        "session_id": frame.session_id,
+        "index": frame.index,
+        "timestamp_sec": frame.timestamp_sec,
+        "width": frame.width,
+        "height": frame.height,
+        "dhash": frame.dhash,
+        "diff_score": frame.diff_score,
+        "reason": frame.reason,
+        "mime_type": frame.mime_type,
+        "file_path": frame.file_path,
+        "captured_at": frame.captured_at,
+        "bytes_len": frame.bytes.len(),
+    });
+
+    let mut content = Vec::with_capacity(2);
+    if include_image && !frame.bytes.is_empty() {
+        content.push(json!({
+            "type": "image",
+            "data": BASE64.encode(&frame.bytes),
+            "mimeType": frame.mime_type
+        }));
+    }
+    content.push(json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+    }));
+
+    Ok(json!({
+        "content": content,
+        "isError": false
+    }))
+}
+
+async fn call_get_meeting_bundle(state: &McpState, args: &Value) -> Result<Value> {
+    let session_id = parse_required_uuid(args, "session_id")?;
+    let inline_images = args
+        .get("inline_images")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_inline = resolve_max_inline(args.get("max_inline").and_then(|v| v.as_u64()));
+
+    let bundle = state.engine().get_meeting_bundle(session_id).await?;
+    let session_dir = state.engine().storage().session_dir(session_id);
+    let mut image_blocks = Vec::new();
+
+    if inline_images && max_inline > 0 {
+        if !bundle.sheets.is_empty() {
+            for sheet in bundle.sheets.iter().take(max_inline) {
+                if let Ok((bytes, mime)) =
+                    read_safe_artifact(&session_dir, "sheets", &sheet.file_path)
+                {
+                    image_blocks.push(json!({
+                        "type": "image",
+                        "data": BASE64.encode(bytes),
+                        "mimeType": mime
+                    }));
+                }
+            }
+        } else {
+            for frame in bundle.frames.iter().take(max_inline) {
+                if let Ok((bytes, mime)) =
+                    read_safe_artifact(&session_dir, "frames", &frame.file_path)
+                {
+                    image_blocks.push(json!({
+                        "type": "image",
+                        "data": BASE64.encode(bytes),
+                        "mimeType": mime
+                    }));
+                }
+            }
+        }
+    }
+
+    let payload = serde_json::to_value(&bundle)?;
+    let mut content = Vec::with_capacity(1 + image_blocks.len());
+    content.push(json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    }));
+    content.extend(image_blocks);
+
+    Ok(json!({
+        "content": content,
+        "isError": false
+    }))
+}
+
+async fn call_annotate_session(state: &McpState, args: &Value) -> Result<Value> {
+    let session_id = parse_required_uuid(args, "session_id")?;
+    let text = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("missing required non-empty string argument `text`")?
+        .to_string();
+    let timestamp_sec = args.get("timestamp_sec").and_then(|v| v.as_f64());
+
+    let event = state
+        .engine()
+        .annotate_session(session_id, timestamp_sec, text)
+        .await?;
+    Ok(tool_text_result(&serde_json::to_value(event)?))
+}
+
+async fn call_manage_webhooks(state: &McpState, args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .context("missing required string argument `action`")?;
+
+    let storage = state.engine().storage();
+
+    match action {
+        "list" => {
+            let hooks: Vec<Value> = storage
+                .list_webhooks()?
+                .into_iter()
+                .map(|h| redacted_webhook(&h))
+                .collect();
+            Ok(tool_text_result(&json!({
+                "count": hooks.len(),
+                "webhooks": hooks
+            })))
+        }
+        "create" => {
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| crate::api::webhooks::is_valid_webhook_url(s) && is_valid_http_url(s))
+                .context("`url` must be a valid http:// or https:// URL with a non-empty host")?
+                .to_string();
+            let events: Vec<String> = match args.get("events") {
+                Some(v) if !v.is_null() => {
+                    serde_json::from_value(v.clone()).context("invalid `events` array")?
+                }
+                _ => vec!["*".to_string()],
+            };
+            let secret = args
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            let hook = WebhookRecord {
+                id: Uuid::new_v4(),
+                url,
+                events,
+                secret,
+                enabled,
+                created_at: Utc::now(),
+            };
+            storage.upsert_webhook(&hook)?;
+            Ok(tool_text_result(&redacted_webhook(&hook)))
+        }
+        "delete" => {
+            let id = parse_required_uuid(args, "id")?;
+            let deleted = storage.delete_webhook(id)?;
+            Ok(tool_text_result(&json!({ "id": id, "deleted": deleted })))
+        }
+        "test" => {
+            let id = parse_required_uuid(args, "id")?;
+            let hook = storage
+                .get_webhook(id)?
+                .with_context(|| format!("webhook not found: {id}"))?;
+            let payload = json!({
+                "event": "webhook.test",
+                "webhook_id": hook.id,
+                "timestamp": Utc::now().to_rfc3339(),
+                "source": "frametray-mcp"
+            });
+            let body = serde_json::to_vec(&payload)?;
+
+            let mut req = state
+                .http
+                .post(&hook.url)
+                .header("Content-Type", "application/json")
+                .header("X-FrameTray-Event", "webhook.test");
+
+            let signature_sent = if let Some(secret) = hook.secret.as_deref().filter(|s| !s.is_empty())
+            {
+                let sig = sign_hmac_sha256(secret, &body);
+                req = req.header("X-FrameTray-Signature-256", sig);
+                true
+            } else {
+                false
+            };
+
+            let resp = req.body(body).send().await;
+            match resp {
+                Ok(r) => Ok(tool_text_result(&json!({
+                    "id": hook.id,
+                    "url": hook.url,
+                    "ok": r.status().is_success(),
+                    "status_code": r.status().as_u16(),
+                    "signature_sent": signature_sent
+                }))),
+                Err(e) => Ok(tool_text_result(&json!({
+                    "id": hook.id,
+                    "url": hook.url,
+                    "ok": false,
+                    "error": e.to_string(),
+                    "signature_sent": signature_sent
+                }))),
+            }
+        }
+        other => anyhow::bail!("unsupported webhook action `{other}` (expected list, create, delete, or test)"),
+    }
+}
+
+fn redacted_webhook(hook: &WebhookRecord) -> Value {
+    json!({
+        "id": hook.id,
+        "url": hook.url,
+        "events": hook.events,
+        "enabled": hook.enabled,
+        "secret_configured": hook.secret.as_deref().is_some_and(|s| !s.is_empty()),
+        "created_at": hook.created_at
+    })
+}
+
+fn sign_hmac_sha256(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.starts_with(['/', '?', '#', ':', '@'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    reqwest::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Resources (8 total)
+// ---------------------------------------------------------------------------
+
+fn resource_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "frametray://status",
+            "name": "Daemon Status",
+            "description": "Live FrameTray daemon state, active session, FFmpeg capabilities, and VoxTray pairing status.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "frametray://frame/latest",
+            "name": "Latest Live Frame",
+            "description": "Most recently captured screenshot or live recording frame (base64 image blob).",
+            "mimeType": "image/jpeg"
+        }),
+        json!({
+            "uri": "frametray://live/stream",
+            "name": "Live Stream Descriptor",
+            "description": "Metadata for the active live stream endpoints (MJPEG/SSE/WS) and latest frame dHash.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "frametray://sessions",
+            "name": "Sessions Index",
+            "description": "List of recent recorded and extracted sessions.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "frametray://sessions/{id}/manifest",
+            "name": "Session Manifest",
+            "description": "Session metadata, frame index, and contact sheet manifest for a session UUID.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "frametray://sessions/{id}/frame/{n}",
+            "name": "Session Frame",
+            "description": "Single extracted frame image (1-based index n) safely resolved from session storage.",
+            "mimeType": "image/webp"
+        }),
+        json!({
+            "uri": "frametray://sessions/{id}/sheet/{n}",
+            "name": "Session Contact Sheet",
+            "description": "Tiled storyboard contact sheet image (1-based index n) safely resolved from session storage.",
+            "mimeType": "image/jpeg"
+        }),
+        json!({
+            "uri": "frametray://sessions/{id}/events",
+            "name": "Session Events",
+            "description": "Timestamped bookmarks and synced VoxTray transcript cues for a session UUID.",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+fn resource_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "frametray://sessions/{id}/manifest",
+            "name": "Session Manifest",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "frametray://sessions/{id}/frame/{n}",
+            "name": "Session Frame",
+            "mimeType": "image/webp"
+        }),
+        json!({
+            "uriTemplate": "frametray://sessions/{id}/sheet/{n}",
+            "name": "Session Contact Sheet",
+            "mimeType": "image/jpeg"
+        }),
+        json!({
+            "uriTemplate": "frametray://sessions/{id}/events",
+            "name": "Session Events",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+async fn handle_resources_read(state: &McpState, id: Value, params: &Value) -> JsonRpcResponse {
+    let uri = match params.get("uri").and_then(|v| v.as_str()) {
+        Some(u) if !u.trim().is_empty() => u.trim(),
+        _ => return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing required param `uri`"),
+    };
+
+    match read_resource(state, uri).await {
+        Ok(contents) => JsonRpcResponse::ok(id, json!({ "contents": [contents] })),
+        Err(ResourceError::NotFound(msg)) => JsonRpcResponse::err(id, ERR_RESOURCE_NOT_FOUND, msg),
+        Err(ResourceError::Invalid(msg)) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, msg),
+        Err(ResourceError::Internal(msg)) => JsonRpcResponse::err(id, ERR_INTERNAL, msg),
+    }
+}
+
+enum ResourceError {
+    NotFound(String),
+    Invalid(String),
+    Internal(String),
+}
+
+async fn read_resource(state: &McpState, uri: &str) -> std::result::Result<Value, ResourceError> {
+    match uri {
+        "frametray://status" => {
+            let status = state
+                .engine()
+                .status()
+                .await
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            Ok(json_resource(uri, &serde_json::to_value(status).unwrap_or(Value::Null)))
+        }
+        "frametray://frame/latest" => match state.engine().get_live_frame().await {
+            Some(frame) if !frame.bytes.is_empty() => Ok(json!({
+                "uri": uri,
+                "mimeType": frame.mime_type,
+                "blob": BASE64.encode(&frame.bytes)
+            })),
+            _ => Ok(json_resource(
+                uri,
+                &json!({ "available": false, "message": "no live frame captured yet" }),
+            )),
+        },
+        "frametray://live/stream" => {
+            let cfg = &state.engine().config().server;
+            let base = format!("http://{}:{}", cfg.host, cfg.port);
+            let latest = state.engine().get_live_frame().await.map(|f| {
+                json!({
+                    "session_id": f.session_id,
+                    "index": f.index,
+                    "timestamp_sec": f.timestamp_sec,
+                    "width": f.width,
+                    "height": f.height,
+                    "dhash": f.dhash,
+                    "mime_type": f.mime_type,
+                    "captured_at": f.captured_at
+                })
+            });
+            let active = state.engine().active_session().await;
+            Ok(json_resource(
+                uri,
+                &json!({
+                    "active_session_id": active.as_ref().map(|s| s.id),
+                    "active_status": active.as_ref().map(|s| s.status),
+                    "latest_frame": latest,
+                    "endpoints": {
+                        "mjpeg": format!("{base}/api/v1/stream/mjpeg"),
+                        "sse": format!("{base}/api/v1/stream/sse"),
+                        "ws": format!("ws://{}:{}/api/v1/stream/ws", cfg.host, cfg.port),
+                        "mcp": format!("{base}/mcp")
+                    }
+                }),
+            ))
+        }
+        "frametray://sessions" => {
+            let sessions = state
+                .engine()
+                .storage()
+                .list_sessions(100)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            Ok(json_resource(uri, &json!({ "sessions": sessions })))
+        }
+        _ => read_session_resource(state, uri),
+    }
+}
+
+fn read_session_resource(state: &McpState, uri: &str) -> std::result::Result<Value, ResourceError> {
+    let rest = uri
+        .strip_prefix("frametray://sessions/")
+        .ok_or_else(|| ResourceError::NotFound(format!("unknown resource URI: {uri}")))?;
+
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return Err(ResourceError::Invalid(format!("invalid session resource URI: {uri}")));
+    }
+
+    let session_id = Uuid::parse_str(parts[0])
+        .map_err(|_| ResourceError::Invalid(format!("invalid session UUID in URI: {uri}")))?;
+    let storage = state.engine().storage();
+
+    match parts.as_slice() {
+        [_, "manifest"] => {
+            let session = storage
+                .get_session(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?
+                .ok_or_else(|| ResourceError::NotFound(format!("session not found: {session_id}")))?;
+            let frames = storage
+                .list_frames(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            let sheets = storage
+                .list_sheets(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            Ok(json_resource(
+                uri,
+                &json!({
+                    "session": session,
+                    "frames": frames,
+                    "sheets": sheets
+                }),
+            ))
+        }
+        [_, "events"] => {
+            let _session = storage
+                .get_session(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?
+                .ok_or_else(|| ResourceError::NotFound(format!("session not found: {session_id}")))?;
+            let events = storage
+                .list_events(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            Ok(json_resource(uri, &json!({ "session_id": session_id, "events": events })))
+        }
+        [_, "frame", n_str] => {
+            let index: usize = n_str
+                .parse()
+                .map_err(|_| ResourceError::Invalid(format!("invalid frame index: {n_str}")))?;
+            let frames = storage
+                .list_frames(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            let frame = frames
+                .into_iter()
+                .find(|f| f.index == index)
+                .ok_or_else(|| {
+                    ResourceError::NotFound(format!(
+                        "frame {index} not found in session {session_id}"
+                    ))
+                })?;
+            let (bytes, mime) =
+                read_safe_artifact(&storage.session_dir(session_id), "frames", &frame.file_path)
+                    .map_err(|e| ResourceError::NotFound(e.to_string()))?;
+            Ok(json!({
+                "uri": uri,
+                "mimeType": mime,
+                "blob": BASE64.encode(bytes)
+            }))
+        }
+        [_, "sheet", n_str] => {
+            let index: usize = n_str
+                .parse()
+                .map_err(|_| ResourceError::Invalid(format!("invalid sheet index: {n_str}")))?;
+            let sheets = storage
+                .list_sheets(session_id)
+                .map_err(|e| ResourceError::Internal(e.to_string()))?;
+            let sheet = sheets
+                .into_iter()
+                .find(|s| s.index == index)
+                .ok_or_else(|| {
+                    ResourceError::NotFound(format!(
+                        "sheet {index} not found in session {session_id}"
+                    ))
+                })?;
+            let (bytes, mime) =
+                read_safe_artifact(&storage.session_dir(session_id), "sheets", &sheet.file_path)
+                    .map_err(|e| ResourceError::NotFound(e.to_string()))?;
+            Ok(json!({
+                "uri": uri,
+                "mimeType": mime,
+                "blob": BASE64.encode(bytes)
+            }))
+        }
+        _ => Err(ResourceError::NotFound(format!("unknown resource URI: {uri}"))),
+    }
+}
+
+fn json_resource(uri: &str, payload: &Value) -> Value {
+    json!({
+        "uri": uri,
+        "mimeType": "application/json",
+        "text": serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Prompts (3 total)
+// ---------------------------------------------------------------------------
+
+fn prompt_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "summarize_meeting_visual",
+            "description": "Summarize a recorded meeting by combining visual frames/contact sheets with synced VoxTray transcript cues.",
+            "arguments": [
+                { "name": "session_id", "description": "FrameTray session UUID", "required": true },
+                { "name": "focus", "description": "Optional topic or decision area to focus on", "required": false }
+            ]
+        }),
+        json!({
+            "name": "debug_screen_recording",
+            "description": "Analyze a screen recording chronologically to identify UI bugs, errors, regressions, and root causes.",
+            "arguments": [
+                { "name": "session_id", "description": "FrameTray session UUID", "required": true },
+                { "name": "symptom", "description": "Optional bug symptom or timestamp hint", "required": false }
+            ]
+        }),
+        json!({
+            "name": "explain_current_screen",
+            "description": "Capture or fetch the current live frame and explain what is visible on screen.",
+            "arguments": [
+                { "name": "question", "description": "Optional specific question about the screen", "required": false },
+                { "name": "preset", "description": "Frame resolution preset: compact, balanced, or crisp", "required": false }
+            ]
+        }),
+    ]
+}
+
+fn handle_prompts_get(id: Value, params: &Value) -> JsonRpcResponse {
+    let name = match params.get("name").and_then(|v| v.as_str()) {
+        Some(n) => n,
+        None => {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing required param `name`")
+        }
+    };
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    match name {
+        "summarize_meeting_visual" => {
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<session_id>");
+            let focus = args
+                .get("focus")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|f| format!(" Pay special attention to: {f}."))
+                .unwrap_or_default();
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "description": "Visual + transcript meeting summary workflow",
+                    "messages": [{
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Call `frametray_get_meeting_bundle` with session_id `{sid}` and `inline_images: true` (and `frametray_get_session_frames` for any detailed slides). Produce a structured chronological summary correlating screen changes, bookmarks, and VoxTray transcript cues, plus decisions and action items.{focus}"
+                            )
+                        }
+                    }]
+                }),
+            )
+        }
+        "debug_screen_recording" => {
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<session_id>");
+            let symptom = args
+                .get("symptom")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" Reported symptom: {s}."))
+                .unwrap_or_default();
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "description": "Step-by-step screen recording debugging workflow",
+                    "messages": [{
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Inspect session `{sid}` using `frametray_get_meeting_bundle` and `frametray_get_session_frames` (bounded inline images). Trace the UI state transitions chronologically, pinpoint the first frame where unexpected behavior or errors appear, quote visible error text, and propose likely root causes and reproduction steps.{symptom}"
+                            )
+                        }
+                    }]
+                }),
+            )
+        }
+        "explain_current_screen" => {
+            let question = args
+                .get("question")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Explain what is currently visible on screen and highlight anything notable or actionable.");
+            let preset = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("balanced");
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "description": "Live screen inspection workflow",
+                    "messages": [{
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Fetch the current screen via `frametray_get_live_frame` (or capture a fresh frame with `frametray_capture_screenshot` using preset `{preset}` if no live frame is available). Then answer: {question}"
+                            )
+                        }
+                    }]
+                }),
+            )
+        }
+        unknown => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, format!("unknown prompt: {unknown}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe filesystem & parsing helpers
+// ---------------------------------------------------------------------------
+
+fn safe_resolve_inside(session_dir: &Path, sub_dir: &str, candidate: &str) -> Result<PathBuf> {
+    if candidate.is_empty() || candidate.contains('\0') {
+        anyhow::bail!("invalid artifact path");
+    }
+    let base_dir = session_dir.join(sub_dir);
+    let base_canon = base_dir
+        .canonicalize()
+        .with_context(|| format!("artifact directory unavailable: {}", base_dir.display()))?;
+
+    let cand_path = Path::new(candidate);
+    let resolved = if cand_path.is_absolute() {
+        cand_path.to_path_buf()
+    } else if candidate.starts_with(&format!("{sub_dir}/"))
+        || candidate.starts_with(&format!("{sub_dir}\\"))
+    {
+        session_dir.join(cand_path)
+    } else {
+        base_dir.join(cand_path)
+    };
+
+    let resolved_canon = resolved
+        .canonicalize()
+        .context("artifact file not found")?;
+
+    if !resolved_canon.starts_with(&base_canon) {
+        anyhow::bail!("refusing to read path outside session {sub_dir}/ directory");
+    }
+    if !resolved_canon.is_file() {
+        anyhow::bail!("artifact path is not a regular file");
+    }
+    Ok(resolved_canon)
+}
+
+fn read_safe_artifact(
+    session_dir: &Path,
+    sub_dir: &str,
+    candidate: &str,
+) -> Result<(Vec<u8>, &'static str)> {
+    let path = safe_resolve_inside(session_dir, sub_dir, candidate)?;
+    let bytes = std::fs::read(&path).context("failed to read artifact file")?;
+    let mime = guess_image_mime(&path);
+    Ok((bytes, mime))
+}
+
+fn guess_image_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_required_uuid(args: &Value, key: &str) -> Result<Uuid> {
+    let raw = args
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("missing required UUID argument `{key}`"))?;
+    Uuid::parse_str(raw).with_context(|| format!("invalid UUID for `{key}`: {raw}"))
+}
+
+fn parse_session_status(raw: &str) -> Result<SessionStatus> {
+    match raw {
+        "recording" => Ok(SessionStatus::Recording),
+        "paused" => Ok(SessionStatus::Paused),
+        "processing" => Ok(SessionStatus::Processing),
+        "completed" => Ok(SessionStatus::Completed),
+        "failed" => Ok(SessionStatus::Failed),
+        other => anyhow::bail!("invalid session status `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::SyntheticCaptureBackend;
+    use crate::config::AppConfig;
+    use crate::events::EventBus;
+    use crate::models::FrameRecord;
+    use crate::storage::Storage;
+    use tempfile::TempDir;
+
+    fn make_test_state() -> (TempDir, McpState) {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.storage.data_dir = Some(dir.path().to_path_buf());
+        cfg.voxtray.enabled = false;
+        let storage = Storage::open(dir.path()).expect("storage");
+        let bus = EventBus::default();
+        let backend = Arc::new(SyntheticCaptureBackend::default());
+        let engine = FrameTrayEngine::new(cfg, storage, bus, backend);
+        (dir, McpState::new(engine))
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_capabilities_and_protocol_version() {
+        let (_dir, state) = make_test_state();
+        let resp = dispatch_value(
+            &state,
+            Some("sess-1"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {}
+            }),
+        )
+        .await
+        .expect("response");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(resp["result"]["serverInfo"]["name"], "frametray");
+        assert_eq!(resp["result"]["capabilities"]["resources"]["subscribe"], true);
+    }
+
+    #[tokio::test]
+    async fn tools_list_exposes_all_15_tools() {
+        let (_dir, state) = make_test_state();
+        let resp = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .await
+        .expect("response");
+        let tools = resp["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 15);
+        let names: HashSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in [
+            "frametray_status",
+            "frametray_list_targets",
+            "frametray_capture_screenshot",
+            "frametray_start_recording",
+            "frametray_stop_recording",
+            "frametray_pause_recording",
+            "frametray_resume_recording",
+            "frametray_save_clip_buffer",
+            "frametray_extract_frames",
+            "frametray_list_sessions",
+            "frametray_get_session_frames",
+            "frametray_get_live_frame",
+            "frametray_get_meeting_bundle",
+            "frametray_annotate_session",
+            "frametray_manage_webhooks",
+        ] {
+            assert!(names.contains(expected), "missing tool {expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_and_prompts_list_counts_match_contract() {
+        let (_dir, state) = make_test_state();
+        let res = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
+        )
+        .await
+        .expect("resources response");
+        assert_eq!(res["result"]["resources"].as_array().unwrap().len(), 8);
+
+        let prompts = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "prompts/list" }),
+        )
+        .await
+        .expect("prompts response");
+        assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn dispatch_notification_returns_none() {
+        let (_dir, state) = make_test_state();
+        let resp = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+        assert!(resp.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_live_frame_only_if_changed_skips_image_on_matching_hash() {
+        let (_dir, state) = make_test_state();
+        // Capture a real synthetic frame via FFmpeg lavfi.
+        let cap = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": { "preset": "compact", "format": "jpeg" }
+                }
+            }),
+        )
+        .await
+        .expect("capture response");
+        assert_eq!(cap["result"]["isError"], false);
+        let meta_text = cap["result"]["content"][1]["text"].as_str().unwrap();
+        let meta: Value = serde_json::from_str(meta_text).unwrap();
+        let dhash = meta["dhash"].as_str().unwrap().to_string();
+
+        // Matching hash -> unchanged: true and NO image block.
+        let same = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_get_live_frame",
+                    "arguments": { "only_if_changed": true, "last_hash": dhash }
+                }
+            }),
+        )
+        .await
+        .expect("live frame same");
+        let same_blocks = same["result"]["content"].as_array().unwrap();
+        assert_eq!(same_blocks.len(), 1);
+        let same_json: Value = serde_json::from_str(same_blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(same_json["unchanged"], true);
+        assert_eq!(same_json["dhash"], dhash);
+
+        // Different hash -> unchanged: false WITH image block.
+        let diff = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_get_live_frame",
+                    "arguments": { "only_if_changed": true, "last_hash": "0000000000000000" }
+                }
+            }),
+        )
+        .await
+        .expect("live frame diff");
+        let diff_blocks = diff["result"]["content"].as_array().unwrap();
+        assert_eq!(diff_blocks.len(), 2);
+        assert_eq!(diff_blocks[0]["type"], "image");
+    }
+
+    #[test]
+    fn max_inline_bounds_to_20() {
+        assert_eq!(resolve_max_inline(None), 6);
+        assert_eq!(resolve_max_inline(Some(0)), 0);
+        assert_eq!(resolve_max_inline(Some(12)), 12);
+        assert_eq!(resolve_max_inline(Some(20)), 20);
+        assert_eq!(resolve_max_inline(Some(99)), 20);
+    }
+
+    #[test]
+    fn safe_resolve_inside_blocks_traversal() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("session-1");
+        let frames_dir = session_dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        let good = frames_dir.join("00001.jpg");
+        std::fs::write(&good, b"jpg").unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"nope").unwrap();
+
+        assert!(safe_resolve_inside(&session_dir, "frames", "00001.jpg").is_ok());
+        assert!(safe_resolve_inside(&session_dir, "frames", "frames/00001.jpg").is_ok());
+        assert!(safe_resolve_inside(&session_dir, "frames", &good.to_string_lossy()).is_ok());
+        assert!(safe_resolve_inside(&session_dir, "frames", "../../secret.txt").is_err());
+        assert!(safe_resolve_inside(&session_dir, "frames", &secret.to_string_lossy()).is_err());
+    }
+
+    #[tokio::test]
+    async fn resource_read_rejects_traversal_and_enforces_safe_storage_lookup() {
+        let (_dir, state) = make_test_state();
+        let bad = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "resources/read",
+                "params": { "uri": "frametray://sessions/../../etc/passwd/frame/1" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(bad.get("error").is_some());
+
+        // Seed a session whose frame row points outside its session frames/ dir.
+        let outside = _dir.path().join("outside.jpg");
+        std::fs::write(&outside, b"secret").unwrap();
+        let sid = Uuid::new_v4();
+        let storage = state.engine().storage();
+        storage.ensure_session_dirs(sid).unwrap();
+        let session = crate::models::Session {
+            id: sid,
+            title: "traversal-test".to_string(),
+            status: SessionStatus::Completed,
+            tags: vec![],
+            target: CaptureTarget::PrimaryDisplay,
+            created_at: Utc::now(),
+            ended_at: Some(Utc::now()),
+            duration_sec: Some(1.0),
+            video_path: None,
+            frame_count: 1,
+            sheet_count: 0,
+            voxtray_session_id: None,
+            extraction: ExtractionOptions::default(),
+        };
+        storage.upsert_session(&session).unwrap();
+        storage
+            .insert_frames(&[FrameRecord {
+                id: Uuid::new_v4(),
+                session_id: sid,
+                index: 1,
+                timestamp_sec: 0.0,
+                file_path: outside.to_string_lossy().to_string(),
+                width: 10,
+                height: 10,
+                dhash: "0000000000000000".to_string(),
+                diff_score: 0.0,
+                reason: "manual".to_string(),
+                created_at: Utc::now(),
+            }])
+            .unwrap();
+
+        let escaped = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "resources/read",
+                "params": { "uri": format!("frametray://sessions/{sid}/frame/1") }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(escaped.get("error").is_some());
+    }
+
+    #[test]
+    fn sign_hmac_sha256_matches_known_vector() {
+        let sig = sign_hmac_sha256("secret", b"hello");
+        assert_eq!(
+            sig,
+            "sha256=88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b"
+        );
+    }
+
+    #[test]
+    fn event_resource_uris_maps_daemon_events() {
+        let sid = Uuid::new_v4();
+        let uris = event_resource_uris(&DaemonEvent::FrameCaptured {
+            session_id: Some(sid),
+            index: 1,
+            timestamp_sec: 0.0,
+            file_path: "x".to_string(),
+            dhash: "0000000000000000".to_string(),
+            diff_score: 1.0,
+            reason: "manual".to_string(),
+        });
+        assert!(uris.contains(&"frametray://frame/latest".to_string()));
+        assert!(uris.contains(&"frametray://live/stream".to_string()));
+        assert!(uris.contains(&format!("frametray://sessions/{sid}/manifest")));
+    }
+
+    #[tokio::test]
+    async fn prompts_get_returns_messages_for_all_three_prompts() {
+        let (_dir, state) = make_test_state();
+        for name in [
+            "summarize_meeting_visual",
+            "debug_screen_recording",
+            "explain_current_screen",
+        ] {
+            let resp = dispatch_value(
+                &state,
+                None,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "prompts/get",
+                    "params": { "name": name, "arguments": { "session_id": "abc" } }
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(resp["result"]["messages"].as_array().is_some_and(|m| !m.is_empty()));
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_webhooks_create_rejects_empty_host_and_bad_scheme() {
+        let (_dir, state) = make_test_state();
+        for bad_url in [
+            "",
+            "http://",
+            "https://",
+            "http:///path",
+            "http://:8080",
+            "ftp://example.com/hook",
+        ] {
+            let resp = dispatch_value(
+                &state,
+                None,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 40,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "frametray_manage_webhooks",
+                        "arguments": { "action": "create", "url": bad_url }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "expected webhook url `{bad_url}` to be rejected"
+            );
+        }
+
+        let ok_resp = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_manage_webhooks",
+                    "arguments": {
+                        "action": "create",
+                        "url": "https://example.com/hook",
+                        "secret": "top-secret"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let text = ok_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("top-secret"));
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["secret_configured"], true);
+    }
+}

@@ -1,0 +1,162 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & Lint (Linux Headless)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify FFmpeg version
+        run: ffmpeg -version | head -n 1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run headless test suite
+        run: cargo test
+
+      - name: Run clippy
+        run: cargo clippy --all-targets
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [test]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux headless build (default features, zero GTK/AppIndicator runtime deps).
+          # To build the Linux system-tray variant instead, install:
+          #   sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev pkg-config
+          # and pass `--features tray` to `cargo build --release`.
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cargo_args: "--locked"
+            ext: ""
+            archive: tar.gz
+
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cargo_args: "--locked --features tray"
+            ext: ".exe"
+            archive: zip
+
+          - name: osx-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            cargo_args: "--locked --features tray"
+            ext: ""
+            archive: tar.gz
+
+          - name: osx-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            cargo_args: "--locked --features tray"
+            ext: ""
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo build --release --target "${{ matrix.target }}" ${{ matrix.cargo_args }}
+
+      - name: Package artifact (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="frametray-${{ matrix.name }}"
+          mkdir -p "dist" "${PKG_DIR}"
+          cp "target/${{ matrix.target }}/release/frametray${{ matrix.ext }}" "${PKG_DIR}/"
+          cp config.example.toml README.md "${PKG_DIR}/"
+          if [ -f LICENSE ]; then cp LICENSE "${PKG_DIR}/"; fi
+          tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Package artifact (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $pkgDir = "frametray-${{ matrix.name }}"
+          New-Item -ItemType Directory -Force -Path "dist", $pkgDir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/frametray${{ matrix.ext }}" "$pkgDir/"
+          Copy-Item "config.example.toml", "README.md" "$pkgDir/"
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$pkgDir/" }
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist/$pkgDir.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frametray-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum frametray-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

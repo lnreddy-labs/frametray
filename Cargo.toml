@@ -1,0 +1,62 @@
+[package]
+name = "frametray"
+version = "0.1.0"
+edition = "2021"
+description = "100% local, cross-platform tray-only screen capture, recording, FFmpeg frame-extraction, and live-streaming daemon with native MCP, REST, WebSocket, SSE, MJPEG, and Webhook APIs — visual companion to VoxTray."
+license = "MIT"
+repository = "https://github.com/lnreddy-labs/frametray"
+homepage = "https://lnreddy-labs.github.io/frametray/"
+keywords = ["screen-capture", "ffmpeg", "mcp", "system-tray", "meetings"]
+categories = ["multimedia::video", "command-line-utilities"]
+
+[features]
+default = []
+# Enable native cross-platform system tray (requires libgtk-3-dev & libayatana-appindicator3-dev on Linux).
+tray = ["dep:tray-icon", "dep:tao"]
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+
+# Serialization, CLI & config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+directories = "5.0"
+
+# Storage (bundled SQLite3 with FTS5)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Image decoding / perceptual hashing / encoding for dedup & inline AI frames
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+base64 = "0.22"
+
+# Optional cross-platform system tray (tray-only, no window / no Dock icon)
+tray-icon = { version = "0.19", optional = true }
+tao = { version = "0.30", optional = true }
+
+# HTTP / WS / SSE / MJPEG / MCP server and client
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+
+# Utilities
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1.0"
+thiserror = "2.0"
+async-trait = "0.1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+tempfile = "3.14"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio-tungstenite = "0.26"

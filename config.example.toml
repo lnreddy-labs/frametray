@@ -1,0 +1,46 @@
+# FrameTray example configuration
+# Linux:   ~/.config/frametray/config.toml
+# macOS:   ~/Library/Application Support/io.frametray.frametray/config.toml
+# Windows: %APPDATA%\frametray\frametray\config\config.toml
+
+[server]
+host = "127.0.0.1"
+port = 4830
+# Optional bearer token (or set FRAMETRAY_API_KEY env var).
+# auth_token = "change-me"
+
+[capture]
+# Preferred FFmpeg binary (falls back to `ffmpeg` on PATH).
+# ffmpeg_path = "/usr/bin/ffmpeg"
+default_fps = 15
+rolling_buffer_sec = 60
+prefer_hardware_encoder = true
+
+[extraction]
+# hybrid | scene | fps | range
+mode = "hybrid"
+# balanced | compact | crisp
+preset = "balanced"
+# Output frame format: jpeg | webp | png
+format = "webp"
+scene_threshold = 0.06
+heartbeat_sec = 20.0
+dedup_enabled = true
+# 64-bit dHash Hamming distance threshold (0..64; lower = stricter dedup)
+dedup_max_hamming = 6
+default_fps = 0.5
+max_frames = 240
+
+[storage]
+# Optional custom data directory (or set FRAMETRAY_DATA_DIR).
+# data_dir = "/path/to/frametray-data"
+# Automatically delete raw .mkv recordings older than N days (0 = keep forever).
+prune_videos_after_days = 14
+max_disk_mb = 5120
+
+[voxtray]
+# Optional visual+audio companion pairing with VoxTray.
+enabled = true
+base_url = "http://127.0.0.1:4829"
+# api_key = ""
+auto_link_meetings = true
