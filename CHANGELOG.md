@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+### Added
+- **Adaptive image profiles (`ImageProfile`)**: `overview` (`768px`), `standard` (`1280px`), `text_dense` (`1568px`, JPEG 4:4:4), `high_detail` (`1920px`, clean lossless), `region_crop` (native 1:1), and `original`, preserving full backward compatibility with `compact`, `balanced`, and `crisp` presets.
+- **Post-capture & multi-region cropping + coordinate transforms**: additive `profile`, `quality`, `crop`, `regions`, `source_capture_id`, `max_age_ms`, `only_if_changed`, `last_hash`, `max_hamming`, and `include_image` parameters across MCP and REST capture APIs, returning `TransformMetadata`, `capture_id`, `captured_at`, and `from_cache`.
+- **Freshness-aware bounded caches (`src/cache.rs`)**: 32 MiB LRU `RawFrameCache` (10 s TTL) and 16 MiB LRU `VariantCache` (`Arc<[u8]>`). Fresh capture requests always grab the live desktop unless `source_capture_id` or `max_age_ms` is explicitly requested (with resolution-downgrade protection).
+- **Hybrid perceptual deduplication (`src/ffmpeg/change_detect.rs`)**: L1 64-bit `dHash` + L2 8×8 localized block-luma delta detector that catches small high-contrast error banners/toasts while continuing to suppress cursor blinks and taskbar clock ticks.
+- **macOS region capture support**: `CaptureTarget::Region` now captures the display via `avfoundation` with FFmpeg `-vf crop=w:h:x:y` (`CaptureBackend::ffmpeg_input_args_with_crop`).
+- **Wired storage retention**: `Storage::prune_captures`, `Storage::enforce_max_disk_mb`, and configurable `cache` / `storage` / `capture` limits in `AppConfig`.
+- **Reproducible Phase 5 benchmark harness & regression suite**: `examples/pipeline_benchmark.rs` and `tests/optimization_regressions.rs`.
+
+### Changed
+- **Single-hop FFmpeg capture & SIMD scaling**: moved screenshot scaling (`flags=area`), cropping, quality-aware `libwebp` encoding (probed via `FfmpegInfo.has_libwebp`), JPEG 4:4:4 (`yuvj444p`), and clean PNG capture directly into FFmpeg, eliminating the intermediate lossy MJPEG hop and pure-Rust `Lanczos3` bottleneck (-80.7% default WebP payload, -39.5% to -63.1% capture latency).
+- **Offloaded CPU & async I/O**: moved image decode, resize, hash, and encode to `tokio::task::spawn_blocking`, disk reads/writes to `tokio::fs`, and added a bounded `max_concurrent_captures` semaphore (2.29× concurrent throughput).
+- **Streaming extraction & O(N) pipe parsing**: refactored `extract_frames_to_session` to process frames incrementally with early FFmpeg termination at `max_frames` (8.24× faster, -56.7% peak RAM), and eliminated O(N²) rescanning in `JpegPipeSplitter`.
+- **Zero-transcode MJPEG fanout & decoupled live recording**: shared `Arc<[u8]>` frames with pre-encoded `jpeg_bytes` on `LiveFrame` (53.2× faster 8-client MJPEG fanout), decoupled FFmpeg stdout drain from preview processing via a bounded `mpsc(4)` channel with `Acquire` pause guards, chunk-streamed multipart video uploads, and zero-DOM JSON forwarding in `run_stdio_bridge`.
+
+### Fixed
+- **Windows DPI & multi-monitor coordinates**: upgraded PowerShell target probes with Per-Monitor DPI Awareness v2 (`SetProcessDpiAwarenessContext`), `GetDpiForMonitor`, real window bounds (`DwmGetWindowAttribute`/`GetWindowRect`), and negative multi-monitor `ddagrab` output mapping.
+- **Linux negative multi-monitor offsets**: removed `.max(0)` coordinate clamping in `build_x11grab_args`.
+- **Tray idle polling storm**: replaced `engine.status().await` on `FrameCaptured` / session events in `src/tray.rs` with `bus().subscriber_count()`.
+- **MCP resource metadata**: fixed dynamic `mimeType` on `frametray://frame/latest`.
+
 ## [0.1.1] - 2026-12-31
 
 ### Fixed

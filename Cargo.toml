@@ -1,6 +1,6 @@
 [package]
 name = "frametray"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "100% local, cross-platform tray-only screen capture, recording, FFmpeg frame-extraction, and live-streaming daemon with native MCP, REST, WebSocket, SSE, MJPEG, and Webhook APIs — visual companion to VoxTray."
 license = "MIT"
