@@ -444,11 +444,7 @@ pub fn run_tray_with_auto_record(
                                                 (TrayState::Recording, Some("processing".into()))
                                             }
                                             SessionStatus::Completed | SessionStatus::Failed => {
-                                                let live = bus_engine
-                                                    .status()
-                                                    .await
-                                                    .map(|s| s.live_clients)
-                                                    .unwrap_or(0);
+                                                let live = bus_engine.bus().subscriber_count();
                                                 if live > 0 {
                                                     (TrayState::Streaming, None)
                                                 } else {
@@ -458,11 +454,7 @@ pub fn run_tray_with_auto_record(
                                         }
                                     }
                                     DaemonEvent::SessionEnded { frame_count, .. } => {
-                                        let live = bus_engine
-                                            .status()
-                                            .await
-                                            .map(|s| s.live_clients)
-                                            .unwrap_or(0);
+                                        let live = bus_engine.bus().subscriber_count();
                                         let s = if live > 0 {
                                             TrayState::Streaming
                                         } else {
@@ -480,11 +472,7 @@ pub fn run_tray_with_auto_record(
                                                 (TrayState::Paused, Some(format!("frame #{index}")))
                                             }
                                             _ => {
-                                                let live = bus_engine
-                                                    .status()
-                                                    .await
-                                                    .map(|s| s.live_clients)
-                                                    .unwrap_or(0);
+                                                let live = bus_engine.bus().subscriber_count();
                                                 let s = if live > 0 {
                                                     TrayState::Streaming
                                                 } else {
@@ -532,6 +520,7 @@ pub fn run_tray_with_auto_record(
                                 preset: None,
                                 format: None,
                                 save_to_session: active_id,
+                                ..Default::default()
                             };
                             if let Err(err) = bg_engine.capture_screenshot(req).await {
                                 error!(error = %err, "tray screenshot capture failed");

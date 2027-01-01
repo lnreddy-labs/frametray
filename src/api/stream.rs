@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::wrappers::BroadcastStream;
@@ -203,19 +204,35 @@ async fn process_ws_command(engine: &FrameTrayEngine, raw: &str) -> serde_json::
     }
 }
 
+/// Return pre-encoded shared JPEG bytes for the latest live frame with zero per-client
+/// decoding/transcoding, offloading fallback transcoding to `tokio::task::spawn_blocking`
+/// only when `jpeg_bytes` is `None`.
+async fn resolve_live_jpeg(engine: &FrameTrayEngine) -> Option<Arc<[u8]>> {
+    if let Some(jpeg) = engine.get_live_frame_jpeg().await {
+        return Some(jpeg);
+    }
+    let frame = engine.get_live_frame().await?;
+    if let Some(jpeg) = frame.jpeg_bytes {
+        return Some(jpeg);
+    }
+    let bytes = Arc::clone(&frame.bytes);
+    let mime = frame.mime_type;
+    tokio::task::spawn_blocking(move || ensure_jpeg_bytes(&bytes, &mime).map(Arc::<[u8]>::from))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// `GET /api/v1/stream/mjpeg` — `multipart/x-mixed-replace; boundary=frame` live JPEG stream.
 pub async fn mjpeg_stream(State(state): State<ApiState>) -> Response {
     let engine = state.engine;
-    let initial = engine
-        .get_live_frame()
-        .await
-        .and_then(|f| ensure_jpeg_bytes(&f.bytes, &f.mime_type));
+    let initial = resolve_live_jpeg(&engine).await;
     let rx = engine.bus().subscribe();
 
     struct MjpegState {
         engine: FrameTrayEngine,
         rx: tokio::sync::broadcast::Receiver<DaemonEvent>,
-        pending: Option<Vec<u8>>,
+        pending: Option<Arc<[u8]>>,
     }
 
     let body_stream = stream::unfold(
@@ -232,18 +249,14 @@ pub async fn mjpeg_stream(State(state): State<ApiState>) -> Response {
             loop {
                 match st.rx.recv().await {
                     Ok(DaemonEvent::FrameCaptured { .. }) => {
-                        if let Some(frame) = st.engine.get_live_frame().await {
-                            if let Some(jpeg) = ensure_jpeg_bytes(&frame.bytes, &frame.mime_type) {
-                                return Some((Ok(format_mjpeg_part(&jpeg)), st));
-                            }
+                        if let Some(jpeg) = resolve_live_jpeg(&st.engine).await {
+                            return Some((Ok(format_mjpeg_part(&jpeg)), st));
                         }
                     }
                     Ok(_) => continue,
                     Err(RecvError::Lagged(_)) => {
-                        if let Some(frame) = st.engine.get_live_frame().await {
-                            if let Some(jpeg) = ensure_jpeg_bytes(&frame.bytes, &frame.mime_type) {
-                                return Some((Ok(format_mjpeg_part(&jpeg)), st));
-                            }
+                        if let Some(jpeg) = resolve_live_jpeg(&st.engine).await {
+                            return Some((Ok(format_mjpeg_part(&jpeg)), st));
                         }
                     }
                     Err(RecvError::Closed) => return None,

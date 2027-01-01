@@ -97,6 +97,31 @@ pub fn detect_display_server_from_env(
     }
 }
 
+/// Format an FFmpeg `x11grab` display+offset input string (`<display>+<x>,<y>`).
+///
+/// X11's root window places `(0, 0)` at the top-left of the combined RandR screen canvas,
+/// while FFmpeg's `x11grab`/`xcbgrab` demuxer parses signed coordinates via `+%d,%d`.
+/// We preserve signed coordinates verbatim instead of silently clamping negative offsets
+/// to `0` (which would mis-capture secondary monitors placed left of or above origin).
+pub fn format_x11grab_input(display: &str, x: i32, y: i32) -> String {
+    format!("{display}+{x},{y}")
+}
+
+/// Normalize a virtual-desktop [`RegionRect`] into X11 root-window non-negative coordinates
+/// when a display topology contains negative monitor origins (shifting by `(-min_x, -min_y)`).
+///
+/// Standard XRandR layouts already start at `(0, 0)` and are returned unchanged.
+pub fn normalize_x11_virtual_rect(rect: &RegionRect, displays: &[DisplayInfo]) -> RegionRect {
+    let min_x = displays.iter().map(|d| d.x).min().unwrap_or(0).min(0);
+    let min_y = displays.iter().map(|d| d.y).min().unwrap_or(0).min(0);
+    RegionRect {
+        x: rect.x.saturating_sub(min_x),
+        y: rect.y.saturating_sub(min_y),
+        width: rect.width,
+        height: rect.height,
+    }
+}
+
 /// Build FFmpeg `x11grab` input arguments for an X11 display, window, or region.
 pub fn build_x11grab_args(display: &str, target: &CaptureTarget, fps: u32) -> Result<Vec<String>> {
     let fps = fps.max(1);
@@ -116,7 +141,7 @@ pub fn build_x11grab_args(display: &str, target: &CaptureTarget, fps: u32) -> Re
             "-draw_mouse".to_string(),
             "1".to_string(),
             "-i".to_string(),
-            format!("{display}+0,0"),
+            format_x11grab_input(display, 0, 0),
         ]),
         CaptureTarget::Display { id, .. } => {
             let trimmed = id.trim();
@@ -131,7 +156,7 @@ pub fn build_x11grab_args(display: &str, target: &CaptureTarget, fps: u32) -> Re
                     "-video_size".to_string(),
                     format!("{}x{}", rect.width, rect.height),
                     "-i".to_string(),
-                    format!("{display}+{},{}", rect.x.max(0), rect.y.max(0)),
+                    format_x11grab_input(display, rect.x, rect.y),
                 ])
             } else if trimmed.starts_with(':') {
                 Ok(vec![
@@ -153,7 +178,7 @@ pub fn build_x11grab_args(display: &str, target: &CaptureTarget, fps: u32) -> Re
                     "-draw_mouse".to_string(),
                     "1".to_string(),
                     "-i".to_string(),
-                    format!("{display}+0,0"),
+                    format_x11grab_input(display, 0, 0),
                 ])
             }
         }
@@ -187,7 +212,7 @@ pub fn build_x11grab_args(display: &str, target: &CaptureTarget, fps: u32) -> Re
                 "-video_size".to_string(),
                 format!("{}x{}", rect.width, rect.height),
                 "-i".to_string(),
-                format!("{display}+{},{}", rect.x.max(0), rect.y.max(0)),
+                format_x11grab_input(display, rect.x, rect.y),
             ])
         }
     }
@@ -212,16 +237,38 @@ pub fn wf_recorder_command_hint(target: &CaptureTarget, output_path: &str) -> Ve
     cmd
 }
 
-/// Parse an X11 geometry string of the form `WxH+X+Y` (supporting negative offsets like `+-100+0`).
+/// Parse an X11 geometry string of the form `WxH+X+Y` or `WxH±X±Y`
+/// (supporting both `+-100+0` and `-100+0` negative offset conventions).
 pub fn parse_x11_geometry(token: &str) -> Option<RegionRect> {
-    let (size_part, offset_part) = token.split_once('+')?;
-    let (w_str, h_str) = size_part.split_once('x')?;
+    let (w_str, rest) = token.split_once('x')?;
     let width = w_str.parse::<u32>().ok()?;
+    let sep1 = rest.find(['+', '-'])?;
+    let h_str = &rest[..sep1];
     let height = h_str.parse::<u32>().ok()?;
     if width == 0 || height == 0 {
         return None;
     }
-    let (x_str, y_str) = offset_part.split_once('+')?;
+
+    let offsets = &rest[sep1..];
+    // Handle `+-X` (xrandr-style signed after `+`), `+X`, or `-X`.
+    let x_start = usize::from(offsets.starts_with('+'));
+    let after_x_sign = if offsets[x_start..].starts_with('-') {
+        x_start + 1
+    } else {
+        x_start
+    };
+    let rel_sep2 = offsets[after_x_sign..].find(['+', '-'])?;
+    let sep2 = after_x_sign + rel_sep2;
+    let x_str = &offsets[x_start..sep2];
+    let y_raw = &offsets[sep2..];
+    let y_str = if y_raw.starts_with("+-") {
+        &y_raw[1..]
+    } else if let Some(stripped) = y_raw.strip_prefix('+') {
+        stripped
+    } else {
+        y_raw
+    };
+
     let x = x_str.parse::<i32>().ok()?;
     let y = y_str.parse::<i32>().ok()?;
     Some(RegionRect {
@@ -664,5 +711,127 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             "out.mkv",
         );
         assert_eq!(hint, vec!["wf-recorder", "-g", "10,20 640x360", "-f", "out.mkv"]);
+    }
+
+    #[test]
+    fn x11grab_preserves_negative_multi_monitor_offsets() {
+        let neg_region = build_x11grab_args(
+            ":0",
+            &CaptureTarget::Region {
+                rect: RegionRect {
+                    x: -1920,
+                    y: -120,
+                    width: 800,
+                    height: 600,
+                },
+            },
+            15,
+        )
+        .unwrap();
+        assert_eq!(neg_region.last().unwrap(), ":0+-1920,-120");
+        assert!(neg_region.windows(2).any(|w| w == ["-video_size", "800x600"]));
+
+        let neg_disp = build_x11grab_args(
+            ":0",
+            &CaptureTarget::Display {
+                id: "1920x1080+-1920+0".to_string(),
+                name: Some("HDMI-2".to_string()),
+            },
+            30,
+        )
+        .unwrap();
+        assert_eq!(neg_disp.last().unwrap(), ":0+-1920,0");
+        assert!(neg_disp.windows(2).any(|w| w == ["-video_size", "1920x1080"]));
+
+        let standard_neg_disp = build_x11grab_args(
+            ":0",
+            &CaptureTarget::Display {
+                id: "1920x1080-1920-1080".to_string(),
+                name: Some("DP-2".to_string()),
+            },
+            30,
+        )
+        .unwrap();
+        assert_eq!(standard_neg_disp.last().unwrap(), ":0+-1920,-1080");
+    }
+
+    #[test]
+    fn parse_x11_geometry_handles_signed_conventions() {
+        assert_eq!(
+            parse_x11_geometry("1920x1080+-1920+0"),
+            Some(RegionRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(
+            parse_x11_geometry("1920x1080-1920+0"),
+            Some(RegionRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(
+            parse_x11_geometry("1280x720+0-720"),
+            Some(RegionRect {
+                x: 0,
+                y: -720,
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert_eq!(
+            parse_x11_geometry("1280x720-1280-720"),
+            Some(RegionRect {
+                x: -1280,
+                y: -720,
+                width: 1280,
+                height: 720,
+            })
+        );
+        assert_eq!(parse_x11_geometry("0x720+0+0"), None);
+    }
+
+    #[test]
+    fn normalize_x11_virtual_rect_shifts_negative_origins_into_root_space() {
+        let displays = vec![
+            DisplayInfo {
+                id: "1920x1080+-1920+0".to_string(),
+                name: "DP-2".to_string(),
+                width: 1920,
+                height: 1080,
+                x: -1920,
+                y: 0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: "2560x1440+0+0".to_string(),
+                name: "DP-1".to_string(),
+                width: 2560,
+                height: 1440,
+                x: 0,
+                y: 0,
+                is_primary: true,
+            },
+        ];
+        let rect = RegionRect {
+            x: -1820,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            normalize_x11_virtual_rect(&rect, &displays),
+            RegionRect {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            }
+        );
     }
 }

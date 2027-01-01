@@ -312,6 +312,7 @@ fn main() -> Result<()> {
             } else {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(async move {
+                    engine.spawn_retention_task();
                     if auto_record {
                         let _ = engine
                             .start_recording(frametray::engine::StartRecordingRequest::default())
@@ -363,13 +364,15 @@ fn main() -> Result<()> {
                         preset: Some(preset.into()),
                         format: Some(format.into()),
                         save_to_session: None,
+                        ..Default::default()
                     })
                     .await?;
                 let saved_path = if let Some(out) = output {
                     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&out, &shot.bytes)
+                    tokio::fs::write(&out, shot.bytes.as_ref())
+                        .await
                         .with_context(|| format!("failed to write screenshot to {}", out.display()))?;
                     out.display().to_string()
                 } else {
@@ -378,6 +381,8 @@ fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "capture_id": shot.capture_id,
+                        "captured_at": shot.captured_at,
                         "file_path": saved_path,
                         "width": shot.width,
                         "height": shot.height,

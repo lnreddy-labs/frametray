@@ -4,9 +4,10 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path as FsPath, PathBuf};
+use tokio::io::AsyncWriteExt;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -14,7 +15,8 @@ use crate::api::webhooks::{is_valid_webhook_url, WebhookDelivery};
 use crate::api::ApiState;
 use crate::engine::{CaptureScreenshotRequest, ExtractionConfigPatch, StartRecordingRequest};
 use crate::models::{
-    CaptureTarget, ExtractionOptions, FrameFormat, FramePreset, SessionStatus, WebhookRecord,
+    CaptureTarget, ExtractionOptions, FrameFormat, FramePreset, ImageProfile, RegionCropRequest,
+    RegionRect, SessionStatus, TransformMetadata, WebhookRecord,
 };
 
 /// Structured JSON error response for REST endpoints.
@@ -253,10 +255,49 @@ pub struct CaptureDto {
     pub save_to_session: Option<Uuid>,
     #[serde(default)]
     pub include_base64: Option<bool>,
+    #[serde(default)]
+    pub profile: Option<ImageProfile>,
+    #[serde(default)]
+    pub quality: Option<u8>,
+    #[serde(default)]
+    pub crop: Option<RegionRect>,
+    #[serde(default)]
+    pub regions: Vec<RegionCropRequest>,
+    #[serde(default)]
+    pub source_capture_id: Option<Uuid>,
+    #[serde(default)]
+    pub max_age_ms: Option<u64>,
+    #[serde(default)]
+    pub only_if_changed: bool,
+    #[serde(default)]
+    pub last_hash: Option<String>,
+    #[serde(default)]
+    pub max_hamming: Option<u32>,
+    #[serde(default)]
+    pub include_image: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegionCropResponseDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub rect: RegionRect,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub dhash: String,
+    pub size_bytes: usize,
+    pub transform: TransformMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct CaptureResponseDto {
+    pub capture_id: Uuid,
+    pub captured_at: DateTime<Utc>,
+    pub from_cache: bool,
+    pub unchanged: bool,
     pub session_id: Option<Uuid>,
     pub timestamp_sec: f64,
     pub width: u32,
@@ -267,6 +308,10 @@ pub struct CaptureResponseDto {
     pub size_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform: Option<TransformMetadata>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<RegionCropResponseDto>,
 }
 
 fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
@@ -285,7 +330,7 @@ pub async fn capture(
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let dto: CaptureDto = parse_optional_json(&body)?;
-    let include_b64 = dto.include_base64.unwrap_or(false);
+    let include_b64 = dto.include_base64.unwrap_or(false) && dto.include_image != Some(false);
     let shot = state
         .engine
         .capture_screenshot(CaptureScreenshotRequest {
@@ -293,17 +338,55 @@ pub async fn capture(
             preset: dto.preset,
             format: dto.format,
             save_to_session: dto.save_to_session,
+            profile: dto.profile,
+            quality: dto.quality,
+            crop: dto.crop,
+            regions: dto.regions,
+            source_capture_id: dto.source_capture_id,
+            max_age_ms: dto.max_age_ms,
+            only_if_changed: dto.only_if_changed,
+            last_hash: dto.last_hash,
+            max_hamming: dto.max_hamming,
+            include_image: dto.include_image,
         })
         .await?;
 
     let size_bytes = shot.bytes.len();
-    let data_base64 = if include_b64 {
+    let data_base64 = if include_b64 && !shot.bytes.is_empty() {
         Some(base64::engine::general_purpose::STANDARD.encode(&shot.bytes))
     } else {
         None
     };
 
+    let regions = shot
+        .regions
+        .into_iter()
+        .map(|r| {
+            let r_size = r.bytes.len();
+            let r_b64 = if include_b64 && !r.bytes.is_empty() {
+                Some(base64::engine::general_purpose::STANDARD.encode(&r.bytes))
+            } else {
+                None
+            };
+            RegionCropResponseDto {
+                label: r.label,
+                rect: r.rect,
+                width: r.width,
+                height: r.height,
+                mime_type: r.mime_type,
+                dhash: r.dhash,
+                size_bytes: r_size,
+                transform: r.transform,
+                data_base64: r_b64,
+            }
+        })
+        .collect();
+
     Ok(Json(CaptureResponseDto {
+        capture_id: shot.capture_id,
+        captured_at: shot.captured_at,
+        from_cache: shot.from_cache,
+        unchanged: shot.unchanged,
         session_id: shot.session_id,
         timestamp_sec: shot.timestamp_sec,
         width: shot.width,
@@ -313,6 +396,8 @@ pub async fn capture(
         file_path: shot.file_path,
         size_bytes,
         data_base64,
+        transform: shot.transform,
+        regions,
     }))
 }
 
@@ -468,13 +553,22 @@ pub async fn extract_video(
                     let ext = sanitize_video_extension(field.file_name());
                     let path = std::env::temp_dir()
                         .join(format!("frametray_upload_{}.{}", Uuid::new_v4(), ext));
-                    let bytes = field.bytes().await.map_err(|err| {
-                        ApiError::bad_request(format!("failed to read uploaded file: {err}"))
-                    })?;
-                    tokio::fs::write(&path, &bytes)
+                    // Register temp guard before streaming so partial uploads are removed on error.
+                    temp_guard.set(path.clone());
+                    let mut file = tokio::fs::File::create(&path)
                         .await
                         .map_err(|err| ApiError::internal(err.into()))?;
-                    temp_guard.set(path);
+                    let mut field = field;
+                    while let Some(chunk) = field.chunk().await.map_err(|err| {
+                        ApiError::bad_request(format!("failed to read uploaded file: {err}"))
+                    })? {
+                        file.write_all(&chunk)
+                            .await
+                            .map_err(|err| ApiError::internal(err.into()))?;
+                    }
+                    file.flush()
+                        .await
+                        .map_err(|err| ApiError::internal(err.into()))?;
                 }
                 "title" => {
                     let text = field

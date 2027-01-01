@@ -45,11 +45,39 @@ impl MacOsCaptureBackend {
     }
 }
 
+/// Build an FFmpeg `crop=w:h:x:y` filter expression for a macOS [`RegionRect`].
+///
+/// `avfoundation` captures a single screen whose local pixel origin is `(0, 0)`,
+/// so negative offsets are safely clamped to `0` after validating positive dimensions.
+pub fn macos_region_crop_filter(rect: &RegionRect) -> Result<String> {
+    validate_region(rect)?;
+    Ok(format!(
+        "crop={}:{}:{}:{}",
+        rect.width,
+        rect.height,
+        rect.x.max(0),
+        rect.y.max(0)
+    ))
+}
+
+/// Build `(input_args, crop_filter)` for capturing a [`RegionRect`] on macOS via
+/// `avfoundation` display capture paired with an FFmpeg `-vf crop=w:h:x:y` filter.
+pub fn macos_region_crop_args(
+    default_screen_index: &str,
+    rect: &RegionRect,
+    fps: u32,
+) -> Result<(Vec<String>, String)> {
+    let crop_vf = macos_region_crop_filter(rect)?;
+    let input_args = build_avfoundation_args(default_screen_index, &CaptureTarget::PrimaryDisplay, fps)?;
+    Ok((input_args, crop_vf))
+}
+
 /// Build FFmpeg `avfoundation` input arguments for macOS targets.
 ///
 /// Note: `avfoundation` does not support input-side region cropping or direct CGWindowID
-/// selection; callers should crop in the FFmpeg filtergraph or use ScreenCaptureKit /
-/// `screencapture -l` / `screencapture -R`.
+/// selection. For [`CaptureTarget::Region`], this validates the region and returns primary
+/// display `avfoundation` input arguments; callers pair this with [`macos_region_crop_filter`]
+/// (or [`macos_region_crop_args`]) to crop cleanly via `-vf crop=w:h:x:y`.
 pub fn build_avfoundation_args(
     default_screen_index: &str,
     target: &CaptureTarget,
@@ -99,9 +127,18 @@ pub fn build_avfoundation_args(
         }
         CaptureTarget::Region { rect } => {
             validate_region(rect)?;
-            anyhow::bail!(
-                "avfoundation does not support input-side region cropping; capture the display and apply a crop filter, use screencapture -R, or use ScreenCaptureKit"
-            )
+            Ok(vec![
+                "-f".to_string(),
+                "avfoundation".to_string(),
+                "-framerate".to_string(),
+                fps.to_string(),
+                "-capture_cursor".to_string(),
+                "1".to_string(),
+                "-pixel_format".to_string(),
+                "uyvy422".to_string(),
+                "-i".to_string(),
+                format!("{default_screen_index}:none"),
+            ])
         }
     }
 }
@@ -281,11 +318,34 @@ impl CaptureBackend for MacOsCaptureBackend {
         build_avfoundation_args(&self.default_screen_index, target, fps)
     }
 
+    fn ffmpeg_input_args_with_crop(
+        &self,
+        target: &CaptureTarget,
+        fps: u32,
+    ) -> Result<(Vec<String>, Option<RegionRect>)> {
+        if let CaptureTarget::Region { rect } = target {
+            validate_region(rect)?;
+            let input_args = build_avfoundation_args(
+                &self.default_screen_index,
+                &CaptureTarget::PrimaryDisplay,
+                fps,
+            )?;
+            return Ok((input_args, Some(*rect)));
+        }
+        Ok((self.ffmpeg_input_args(target, fps)?, None))
+    }
+
     async fn capture_single_frame_jpeg(
         &self,
         ffmpeg_bin: &str,
         target: &CaptureTarget,
     ) -> Result<Vec<u8>> {
+        if let CaptureTarget::Region { rect } = target {
+            let (mut args, crop_vf) = macos_region_crop_args(&self.default_screen_index, rect, 1)?;
+            args.push("-vf".to_string());
+            args.push(crop_vf);
+            return capture_jpeg_with_ffmpeg(ffmpeg_bin, &args).await;
+        }
         let input_args = self.ffmpeg_input_args(target, 1)?;
         capture_jpeg_with_ffmpeg(ffmpeg_bin, &input_args).await
     }
@@ -352,6 +412,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("ScreenCaptureKit"));
+    }
+
+    #[test]
+    fn avfoundation_region_uses_display_input_and_crop_filter() {
+        let rect = RegionRect {
+            x: 120,
+            y: 80,
+            width: 640,
+            height: 360,
+        };
+        let args = build_avfoundation_args("1", &CaptureTarget::Region { rect }, 30).unwrap();
+        assert_eq!(args.last().unwrap(), "1:none");
+
+        let (crop_input_args, crop_vf) = macos_region_crop_args("2", &rect, 15).unwrap();
+        assert_eq!(crop_input_args.last().unwrap(), "2:none");
+        assert_eq!(crop_vf, "crop=640:360:120:80");
+
+        let backend = MacOsCaptureBackend::with_default_screen_index("3");
+        let (backend_args, backend_crop) = backend
+            .ffmpeg_input_args_with_crop(&CaptureTarget::Region { rect }, 20)
+            .unwrap();
+        assert_eq!(backend_args.last().unwrap(), "3:none");
+        assert_eq!(backend_crop, Some(rect));
+
+        let (_, primary_crop) = backend
+            .ffmpeg_input_args_with_crop(&CaptureTarget::PrimaryDisplay, 20)
+            .unwrap();
+        assert_eq!(primary_crop, None);
+
+        let clamped_vf = macos_region_crop_filter(&RegionRect {
+            x: -40,
+            y: -10,
+            width: 320,
+            height: 200,
+        })
+        .unwrap();
+        assert_eq!(clamped_vf, "crop=320:200:0:0");
+
+        let zero_err = build_avfoundation_args(
+            "1",
+            &CaptureTarget::Region {
+                rect: RegionRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 200,
+                },
+            },
+            15,
+        )
+        .unwrap_err();
+        assert!(zero_err.to_string().contains("positive dimensions"));
     }
 
     #[test]
