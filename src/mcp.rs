@@ -35,7 +35,7 @@ use crate::engine::{
 };
 use crate::models::{
     CaptureTarget, DaemonEvent, ExtractionMode, ExtractionOptions, FrameFormat, FramePreset,
-    SessionStatus, WebhookRecord,
+    ImageProfile, RegionCropRequest, RegionRect, SessionStatus, WebhookRecord,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -376,13 +376,15 @@ pub async fn run_stdio_bridge(url: &str, auth_token: Option<&str>) -> Result<()>
                     .unwrap_or("")
                     .to_ascii_lowercase();
 
-                let body = resp.text().await.unwrap_or_default();
-                if status == reqwest::StatusCode::ACCEPTED || body.trim().is_empty() {
+                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let trimmed_bytes = trim_ascii_whitespace(&body_bytes);
+                if status == reqwest::StatusCode::ACCEPTED || trimmed_bytes.is_empty() {
                     continue;
                 }
 
                 if content_type.contains("text/event-stream") {
-                    for sse_line in body.lines() {
+                    let body_str = String::from_utf8_lossy(trimmed_bytes);
+                    for sse_line in body_str.lines() {
                         if let Some(data) = sse_line.strip_prefix("data:") {
                             let data = data.trim();
                             if !data.is_empty() {
@@ -392,13 +394,14 @@ pub async fn run_stdio_bridge(url: &str, auth_token: Option<&str>) -> Result<()>
                             }
                         }
                     }
-                } else if let Ok(json_val) = serde_json::from_str::<Value>(&body) {
-                    write_json_line(&mut stdout, &json_val).await?;
+                } else if forward_bridge_json_bytes(&mut stdout, trimmed_bytes).await? {
+                    // Forwarded validated JSON response directly without full DOM copy.
                 } else if let Some(id) = req_id {
+                    let preview = String::from_utf8_lossy(trimmed_bytes);
                     let err = serde_json::to_value(JsonRpcResponse::err(
                         id,
                         ERR_BRIDGE,
-                        format!("upstream HTTP {status}: {}", body.trim()),
+                        format!("upstream HTTP {status}: {preview}"),
                     ))?;
                     write_json_line(&mut stdout, &err).await?;
                 }
@@ -419,6 +422,56 @@ pub async fn run_stdio_bridge(url: &str, auth_token: Option<&str>) -> Result<()>
     }
 
     Ok(())
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Validate raw JSON bytes and forward them to `writer` as a single NDJSON line.
+///
+/// For compact single-line JSON (the standard output of Axum's `Json` responder),
+/// validates syntax with `serde::de::IgnoredAny` (zero DOM allocation) and writes the
+/// raw bytes directly without `serde_json::from_slice::<Value>` + `serde_json::to_vec`.
+/// Falls back to compact re-serialization only if the upstream JSON spans multiple lines.
+/// Returns `Ok(true)` when valid JSON was forwarded, or `Ok(false)` when input is not JSON.
+async fn forward_bridge_json_bytes<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    raw: &[u8],
+) -> Result<bool> {
+    let trimmed = trim_ascii_whitespace(raw);
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let is_single_line = !trimmed.iter().any(|&b| b == b'\n' || b == b'\r');
+    if is_single_line {
+        if serde_json::from_slice::<serde::de::IgnoredAny>(trimmed).is_ok() {
+            writer.write_all(trimmed).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if let Ok(json_val) = serde_json::from_slice::<Value>(trimmed) {
+        write_json_line(writer, &json_val).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn write_json_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
@@ -514,7 +567,9 @@ async fn dispatch_single(
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
         "tools/call" => handle_tools_call(state, id, &req.params).await,
-        "resources/list" => JsonRpcResponse::ok(id, json!({ "resources": resource_definitions() })),
+        "resources/list" => {
+            JsonRpcResponse::ok(id, json!({ "resources": resource_definitions(state).await }))
+        }
         "resources/templates/list" => {
             JsonRpcResponse::ok(id, json!({ "resourceTemplates": resource_templates() }))
         }
@@ -576,7 +631,7 @@ fn event_resource_uris(event: &DaemonEvent) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tools (15 total)
+// Tools (19 total)
 // ---------------------------------------------------------------------------
 
 fn tool_definitions() -> Vec<Value> {
@@ -593,13 +648,57 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "frametray_capture_screenshot",
-            "description": "Capture a screenshot from a display, window, region, or primary display and return it as an inline base64 image block plus metadata.",
+            "description": "Capture a screenshot from a display, window, region, or primary display (or derive crops/variants from a recent capture) and return inline base64 image block(s) plus metadata.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "object", "description": "Optional CaptureTarget ({kind: primary_display|display|window|region|video_file, ...})." },
                     "preset": { "type": "string", "enum": ["compact", "balanced", "crisp"] },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["overview", "standard", "text_dense", "high_detail", "region_crop", "original", "compact", "balanced", "crisp"],
+                        "description": "Optional adaptive image profile (backward-compatible aliases compact/balanced/crisp also accepted)."
+                    },
                     "format": { "type": "string", "enum": ["jpeg", "webp", "png"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Optional encoder quality override (1..=100)." },
+                    "crop": {
+                        "type": "object",
+                        "description": "Optional post-capture crop rectangle ({x, y, width, height}).",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "regions": {
+                        "type": "array",
+                        "description": "Optional list of named/unnamed crop regions ({label?, rect: {x, y, width, height}}) extracted from a single capture.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "rect": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": { "type": "integer" },
+                                        "y": { "type": "integer" },
+                                        "width": { "type": "integer", "minimum": 1 },
+                                        "height": { "type": "integer", "minimum": 1 }
+                                    },
+                                    "required": ["x", "y", "width", "height"]
+                                }
+                            },
+                            "required": ["rect"]
+                        }
+                    },
+                    "source_capture_id": { "type": "string", "description": "Optional UUID of a recent cached capture to crop or re-render without re-capturing." },
+                    "max_age_ms": { "type": "integer", "minimum": 0, "description": "Optional freshness window in ms permitting reuse of a cached capture; omit or 0 for a fresh capture." },
+                    "only_if_changed": { "type": "boolean", "default": false, "description": "If true and screen matches last_hash within max_hamming, return unchanged=true without image bytes." },
+                    "last_hash": { "type": "string", "description": "Previous 16-char hex perceptual dHash for change gating." },
+                    "max_hamming": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Optional max dHash Hamming distance considered unchanged." },
+                    "include_image": { "type": "boolean", "default": true, "description": "When false, omit inline image bytes and return metadata + capture_id for lazy retrieval." },
                     "save_to_session": { "type": "string", "description": "Optional session UUID to attach the screenshot to." }
                 }
             }
@@ -705,19 +804,54 @@ fn tool_definitions() -> Vec<Value> {
                     "inline_images": { "type": "boolean", "default": false },
                     "max_inline": { "type": "integer", "minimum": 0, "maximum": 20, "default": 6 },
                     "start_index": { "type": "integer", "minimum": 0 },
-                    "end_index": { "type": "integer", "minimum": 0 }
+                    "end_index": { "type": "integer", "minimum": 0 },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["overview", "standard", "text_dense", "high_detail", "region_crop", "original", "compact", "balanced", "crisp"],
+                        "description": "Optional adaptive image profile to derive inline frames on demand."
+                    },
+                    "crop": {
+                        "type": "object",
+                        "description": "Optional crop rectangle ({x, y, width, height}) applied to inline frames.",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"] }
                 }
             }
         }),
         json!({
             "name": "frametray_get_live_frame",
-            "description": "Return the latest live frame. Pass only_if_changed=true with last_hash to receive { unchanged: true, dhash } without image bytes when unchanged.",
+            "description": "Return the latest live frame. Pass only_if_changed=true with last_hash (and optional max_hamming) to receive { unchanged: true, dhash } without image bytes when unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "only_if_changed": { "type": "boolean", "default": false },
                     "last_hash": { "type": "string", "description": "Previous 16-char hex perceptual dHash." },
-                    "include_image": { "type": "boolean", "default": true }
+                    "max_hamming": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Optional max dHash Hamming distance considered unchanged (defaults to 0 exact match)." },
+                    "include_image": { "type": "boolean", "default": true },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["overview", "standard", "text_dense", "high_detail", "region_crop", "original", "compact", "balanced", "crisp"],
+                        "description": "Optional adaptive image profile to derive the live frame on demand."
+                    },
+                    "crop": {
+                        "type": "object",
+                        "description": "Optional crop rectangle ({x, y, width, height}) applied to the live frame.",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"] }
                 }
             }
         }),
@@ -864,7 +998,7 @@ async fn handle_tools_call(state: &McpState, id: Value, params: &Value) -> JsonR
         "frametray_save_clip_buffer" => call_save_clip_buffer(state, &args).await,
         "frametray_extract_frames" => call_extract_frames(state, &args).await,
         "frametray_list_sessions" => call_list_sessions(state, &args),
-        "frametray_get_session_frames" => call_get_session_frames(state, &args),
+        "frametray_get_session_frames" => call_get_session_frames(state, &args).await,
         "frametray_get_live_frame" => call_get_live_frame(state, &args).await,
         "frametray_get_meeting_bundle" => call_get_meeting_bundle(state, &args).await,
         "frametray_annotate_session" => call_annotate_session(state, &args).await,
@@ -911,12 +1045,56 @@ async fn call_capture_screenshot(state: &McpState, args: &Value) -> Result<Value
         }
         _ => None,
     };
+    let profile: Option<ImageProfile> = match args.get("profile") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `profile`")?)
+        }
+        _ => None,
+    };
     let format: Option<FrameFormat> = match args.get("format") {
         Some(v) if !v.is_null() => {
             Some(serde_json::from_value(v.clone()).context("invalid `format`")?)
         }
         _ => None,
     };
+    let quality = args
+        .get("quality")
+        .and_then(|v| v.as_u64())
+        .map(|q| q.clamp(1, 100) as u8);
+    let crop: Option<RegionRect> = match args.get("crop") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `crop` rect")?)
+        }
+        _ => None,
+    };
+    let regions: Vec<RegionCropRequest> = match args.get("regions") {
+        Some(v) if !v.is_null() => {
+            serde_json::from_value(v.clone()).context("invalid `regions` array")?
+        }
+        _ => Vec::new(),
+    };
+    let source_capture_id = match args.get("source_capture_id").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(Uuid::parse_str(raw.trim()).context("invalid `source_capture_id` UUID")?)
+        }
+        _ => None,
+    };
+    let max_age_ms = args.get("max_age_ms").and_then(|v| v.as_u64());
+    let only_if_changed = args
+        .get("only_if_changed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let last_hash = args
+        .get("last_hash")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let max_hamming = args
+        .get("max_hamming")
+        .and_then(|v| v.as_u64())
+        .map(|h| h.min(64) as u32);
+    let include_image = args.get("include_image").and_then(|v| v.as_bool());
     let save_to_session = match args.get("save_to_session").and_then(|v| v.as_str()) {
         Some(raw) if !raw.trim().is_empty() => {
             Some(Uuid::parse_str(raw.trim()).context("invalid `save_to_session` UUID")?)
@@ -931,32 +1109,79 @@ async fn call_capture_screenshot(state: &McpState, args: &Value) -> Result<Value
             preset,
             format,
             save_to_session,
+            profile,
+            quality,
+            crop,
+            regions,
+            source_capture_id,
+            max_age_ms,
+            only_if_changed,
+            last_hash,
+            max_hamming,
+            include_image,
         })
         .await?;
 
-    let meta = json!({
-        "session_id": shot.session_id,
-        "timestamp_sec": shot.timestamp_sec,
-        "width": shot.width,
-        "height": shot.height,
-        "dhash": shot.dhash,
-        "mime_type": shot.mime_type,
-        "file_path": shot.file_path,
-        "bytes_len": shot.bytes.len(),
-    });
+    let mut meta_map = serde_json::Map::new();
+    meta_map.insert("capture_id".into(), json!(shot.capture_id));
+    meta_map.insert("captured_at".into(), json!(shot.captured_at));
+    meta_map.insert("from_cache".into(), json!(shot.from_cache));
+    meta_map.insert("unchanged".into(), json!(shot.unchanged));
+    meta_map.insert("session_id".into(), json!(shot.session_id));
+    meta_map.insert("timestamp_sec".into(), json!(shot.timestamp_sec));
+    meta_map.insert("width".into(), json!(shot.width));
+    meta_map.insert("height".into(), json!(shot.height));
+    meta_map.insert("dhash".into(), json!(shot.dhash));
+    meta_map.insert("mime_type".into(), json!(shot.mime_type));
+    meta_map.insert("file_path".into(), json!(shot.file_path));
+    meta_map.insert("bytes_len".into(), json!(shot.bytes.len()));
+    if let Some(ref transform) = shot.transform {
+        meta_map.insert("transform".into(), json!(transform));
+    }
+
+    let mut content = Vec::with_capacity(2 + shot.regions.len());
+    let emit_images = !shot.unchanged && include_image != Some(false);
+
+    if emit_images && !shot.bytes.is_empty() {
+        content.push(json!({
+            "type": "image",
+            "data": BASE64.encode(&shot.bytes),
+            "mimeType": shot.mime_type
+        }));
+    }
+
+    if !shot.regions.is_empty() {
+        let mut regions_meta = Vec::with_capacity(shot.regions.len());
+        for r in &shot.regions {
+            if emit_images && !r.bytes.is_empty() {
+                content.push(json!({
+                    "type": "image",
+                    "data": BASE64.encode(&r.bytes),
+                    "mimeType": r.mime_type
+                }));
+            }
+            regions_meta.push(json!({
+                "label": r.label,
+                "rect": r.rect,
+                "width": r.width,
+                "height": r.height,
+                "mime_type": r.mime_type,
+                "dhash": r.dhash,
+                "bytes_len": r.bytes.len(),
+                "transform": r.transform,
+            }));
+        }
+        meta_map.insert("regions".into(), Value::Array(regions_meta));
+    }
+
+    let meta = Value::Object(meta_map);
+    content.push(json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
+    }));
 
     Ok(json!({
-        "content": [
-            {
-                "type": "image",
-                "data": BASE64.encode(&shot.bytes),
-                "mimeType": shot.mime_type
-            },
-            {
-                "type": "text",
-                "text": serde_json::to_string_pretty(&meta).unwrap_or_else(|_| meta.to_string())
-            }
-        ],
+        "content": content,
         "isError": false
     }))
 }
@@ -1122,7 +1347,7 @@ fn resolve_max_inline(raw: Option<u64>) -> usize {
         .min(HARD_MAX_INLINE_FRAMES)
 }
 
-fn call_get_session_frames(state: &McpState, args: &Value) -> Result<Value> {
+async fn call_get_session_frames(state: &McpState, args: &Value) -> Result<Value> {
     let session_id = parse_required_uuid(args, "session_id")?;
     let inline_images = args
         .get("inline_images")
@@ -1131,6 +1356,25 @@ fn call_get_session_frames(state: &McpState, args: &Value) -> Result<Value> {
     let max_inline = resolve_max_inline(args.get("max_inline").and_then(|v| v.as_u64()));
     let start_index = args.get("start_index").and_then(|v| v.as_u64()).map(|n| n as usize);
     let end_index = args.get("end_index").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let profile: Option<ImageProfile> = match args.get("profile") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `profile`")?)
+        }
+        _ => None,
+    };
+    let crop: Option<RegionRect> = match args.get("crop") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `crop` rect")?)
+        }
+        _ => None,
+    };
+    let format: Option<FrameFormat> = match args.get("format") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `format`")?)
+        }
+        _ => None,
+    };
+    let needs_variant = profile.is_some() || crop.is_some() || format.is_some();
 
     let storage = state.engine().storage();
     let session = storage
@@ -1151,13 +1395,45 @@ fn call_get_session_frames(state: &McpState, args: &Value) -> Result<Value> {
 
     if inline_images {
         for frame in filtered.iter().take(max_inline) {
-            match read_safe_artifact(&session_dir, "frames", &frame.file_path) {
+            match read_safe_artifact(&session_dir, "frames", &frame.file_path).await {
                 Ok((bytes, mime)) => {
-                    image_blocks.push(json!({
-                        "type": "image",
-                        "data": BASE64.encode(bytes),
-                        "mimeType": mime
-                    }));
+                    if needs_variant {
+                        match state
+                            .engine()
+                            .derive_variant_from_cache(
+                                frame.id,
+                                Some(&bytes),
+                                profile,
+                                format,
+                                None,
+                                crop,
+                            )
+                            .await
+                        {
+                            Ok(variant) => {
+                                image_blocks.push(json!({
+                                    "type": "image",
+                                    "data": BASE64.encode(&variant.bytes),
+                                    "mimeType": variant.mime_type
+                                }));
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    session_id = %session_id,
+                                    frame_index = frame.index,
+                                    error = %e,
+                                    "skipping inline frame variant derivation failure"
+                                );
+                                inline_skipped += 1;
+                            }
+                        }
+                    } else {
+                        image_blocks.push(json!({
+                            "type": "image",
+                            "data": BASE64.encode(bytes),
+                            "mimeType": mime
+                        }));
+                    }
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -1208,10 +1484,32 @@ async fn call_get_live_frame(state: &McpState, args: &Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let max_hamming = args
+        .get("max_hamming")
+        .and_then(|v| v.as_u64())
+        .map(|h| h.min(64) as u32);
     let include_image = args
         .get("include_image")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let profile: Option<ImageProfile> = match args.get("profile") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `profile`")?)
+        }
+        _ => None,
+    };
+    let crop: Option<RegionRect> = match args.get("crop") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `crop` rect")?)
+        }
+        _ => None,
+    };
+    let format: Option<FrameFormat> = match args.get("format") {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v.clone()).context("invalid `format`")?)
+        }
+        _ => None,
+    };
 
     let frame = match state.engine().get_live_frame().await {
         Some(f) => f,
@@ -1224,9 +1522,25 @@ async fn call_get_live_frame(state: &McpState, args: &Value) -> Result<Value> {
         }
     };
 
-    if only_if_changed && last_hash.is_some_and(|h| h.eq_ignore_ascii_case(&frame.dhash)) {
+    let is_unchanged = only_if_changed
+        && last_hash.is_some_and(|h| {
+            if let Some(max_h) = max_hamming.filter(|&m| m > 0) {
+                match (
+                    crate::ffmpeg::dedup::parse_dhash(h),
+                    crate::ffmpeg::dedup::parse_dhash(&frame.dhash),
+                ) {
+                    (Some(a), Some(b)) => crate::ffmpeg::dedup::hamming_distance(a, b) <= max_h,
+                    _ => h.eq_ignore_ascii_case(&frame.dhash),
+                }
+            } else {
+                h.eq_ignore_ascii_case(&frame.dhash)
+            }
+        });
+
+    if is_unchanged {
         return Ok(tool_text_result(&json!({
             "unchanged": true,
+            "capture_id": frame.capture_id,
             "dhash": frame.dhash,
             "session_id": frame.session_id,
             "index": frame.index,
@@ -1234,29 +1548,71 @@ async fn call_get_live_frame(state: &McpState, args: &Value) -> Result<Value> {
         })));
     }
 
-    let meta = json!({
-        "available": true,
-        "unchanged": false,
-        "session_id": frame.session_id,
-        "index": frame.index,
-        "timestamp_sec": frame.timestamp_sec,
-        "width": frame.width,
-        "height": frame.height,
-        "dhash": frame.dhash,
-        "diff_score": frame.diff_score,
-        "reason": frame.reason,
-        "mime_type": frame.mime_type,
-        "file_path": frame.file_path,
-        "captured_at": frame.captured_at,
-        "bytes_len": frame.bytes.len(),
-    });
+    let needs_variant = profile.is_some() || crop.is_some() || format.is_some();
+    let (out_bytes, out_mime, out_width, out_height, out_dhash, out_transform, from_cache) =
+        if needs_variant {
+            let variant = state
+                .engine()
+                .derive_variant_from_cache(
+                    frame.capture_id,
+                    Some(&frame.bytes),
+                    profile,
+                    format,
+                    None,
+                    crop,
+                )
+                .await?;
+            (
+                variant.bytes,
+                variant.mime_type,
+                variant.width,
+                variant.height,
+                variant.dhash,
+                Some(variant.transform),
+                variant.from_cache,
+            )
+        } else {
+            (
+                frame.bytes,
+                frame.mime_type,
+                frame.width,
+                frame.height,
+                frame.dhash,
+                frame.transform,
+                false,
+            )
+        };
+
+    let mut meta_map = serde_json::Map::new();
+    meta_map.insert("available".into(), json!(true));
+    meta_map.insert("unchanged".into(), json!(false));
+    meta_map.insert("capture_id".into(), json!(frame.capture_id));
+    meta_map.insert("session_id".into(), json!(frame.session_id));
+    meta_map.insert("index".into(), json!(frame.index));
+    meta_map.insert("timestamp_sec".into(), json!(frame.timestamp_sec));
+    meta_map.insert("width".into(), json!(out_width));
+    meta_map.insert("height".into(), json!(out_height));
+    meta_map.insert("dhash".into(), json!(out_dhash));
+    meta_map.insert("diff_score".into(), json!(frame.diff_score));
+    meta_map.insert("reason".into(), json!(frame.reason));
+    meta_map.insert("mime_type".into(), json!(out_mime));
+    meta_map.insert("file_path".into(), json!(frame.file_path));
+    meta_map.insert("captured_at".into(), json!(frame.captured_at));
+    meta_map.insert("bytes_len".into(), json!(out_bytes.len()));
+    if needs_variant {
+        meta_map.insert("from_cache".into(), json!(from_cache));
+    }
+    if let Some(ref transform) = out_transform {
+        meta_map.insert("transform".into(), json!(transform));
+    }
+    let meta = Value::Object(meta_map);
 
     let mut content = Vec::with_capacity(2);
-    if include_image && !frame.bytes.is_empty() {
+    if include_image && !out_bytes.is_empty() {
         content.push(json!({
             "type": "image",
-            "data": BASE64.encode(&frame.bytes),
-            "mimeType": frame.mime_type
+            "data": BASE64.encode(&out_bytes),
+            "mimeType": out_mime
         }));
     }
     content.push(json!({
@@ -1286,7 +1642,7 @@ async fn call_get_meeting_bundle(state: &McpState, args: &Value) -> Result<Value
         if !bundle.sheets.is_empty() {
             for sheet in bundle.sheets.iter().take(max_inline) {
                 if let Ok((bytes, mime)) =
-                    read_safe_artifact(&session_dir, "sheets", &sheet.file_path)
+                    read_safe_artifact(&session_dir, "sheets", &sheet.file_path).await
                 {
                     image_blocks.push(json!({
                         "type": "image",
@@ -1298,7 +1654,7 @@ async fn call_get_meeting_bundle(state: &McpState, args: &Value) -> Result<Value
         } else {
             for frame in bundle.frames.iter().take(max_inline) {
                 if let Ok((bytes, mime)) =
-                    read_safe_artifact(&session_dir, "frames", &frame.file_path)
+                    read_safe_artifact(&session_dir, "frames", &frame.file_path).await
                 {
                     image_blocks.push(json!({
                         "type": "image",
@@ -1565,7 +1921,7 @@ async fn call_get_recent_context(state: &McpState, args: &Value) -> Result<Value
             } else {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&canon) {
+            if let Ok(bytes) = tokio::fs::read(&canon).await {
                 let mime = match canon
                     .extension()
                     .and_then(|e| e.to_str())
@@ -1677,7 +2033,17 @@ async fn call_delete_session(state: &McpState, args: &Value) -> Result<Value> {
 // Resources (9 total)
 // ---------------------------------------------------------------------------
 
-fn resource_definitions() -> Vec<Value> {
+async fn resource_definitions(state: &McpState) -> Vec<Value> {
+    let latest_mime = match state.engine().get_live_frame().await {
+        Some(frame) if !frame.mime_type.is_empty() => frame.mime_type,
+        _ => state
+            .engine()
+            .extraction_config()
+            .await
+            .format
+            .mime_type()
+            .to_string(),
+    };
     vec![
         json!({
             "uri": "frametray://status",
@@ -1688,8 +2054,8 @@ fn resource_definitions() -> Vec<Value> {
         json!({
             "uri": "frametray://frame/latest",
             "name": "Latest Live Frame",
-            "description": "Most recently captured screenshot or live recording frame (base64 image blob).",
-            "mimeType": "image/jpeg"
+            "description": "Most recently captured screenshot or live recording frame (base64 image blob matching the active frame's mimeType — WebP, JPEG, or PNG; returns JSON status if no frame is captured yet).",
+            "mimeType": latest_mime
         }),
         json!({
             "uri": "frametray://live/stream",
@@ -1849,11 +2215,14 @@ async fn read_resource(state: &McpState, uri: &str) -> std::result::Result<Value
                 .map_err(|e| ResourceError::Internal(e.to_string()))?;
             Ok(json_resource(uri, &json!({ "sessions": sessions })))
         }
-        _ => read_session_resource(state, uri),
+        _ => read_session_resource(state, uri).await,
     }
 }
 
-fn read_session_resource(state: &McpState, uri: &str) -> std::result::Result<Value, ResourceError> {
+async fn read_session_resource(
+    state: &McpState,
+    uri: &str,
+) -> std::result::Result<Value, ResourceError> {
     let rest = uri
         .strip_prefix("frametray://sessions/")
         .ok_or_else(|| ResourceError::NotFound(format!("unknown resource URI: {uri}")))?;
@@ -1915,6 +2284,7 @@ fn read_session_resource(state: &McpState, uri: &str) -> std::result::Result<Val
                 })?;
             let (bytes, mime) =
                 read_safe_artifact(&storage.session_dir(session_id), "frames", &frame.file_path)
+                    .await
                     .map_err(|e| ResourceError::NotFound(e.to_string()))?;
             Ok(json!({
                 "uri": uri,
@@ -1939,6 +2309,7 @@ fn read_session_resource(state: &McpState, uri: &str) -> std::result::Result<Val
                 })?;
             let (bytes, mime) =
                 read_safe_artifact(&storage.session_dir(session_id), "sheets", &sheet.file_path)
+                    .await
                     .map_err(|e| ResourceError::NotFound(e.to_string()))?;
             Ok(json!({
                 "uri": uri,
@@ -2122,13 +2493,15 @@ fn safe_resolve_inside(session_dir: &Path, sub_dir: &str, candidate: &str) -> Re
     Ok(resolved_canon)
 }
 
-fn read_safe_artifact(
+async fn read_safe_artifact(
     session_dir: &Path,
     sub_dir: &str,
     candidate: &str,
 ) -> Result<(Vec<u8>, &'static str)> {
     let path = safe_resolve_inside(session_dir, sub_dir, candidate)?;
-    let bytes = std::fs::read(&path).context("failed to read artifact file")?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .context("failed to read artifact file")?;
     let mime = guess_image_mime(&path);
     Ok((bytes, mime))
 }
@@ -2556,5 +2929,256 @@ mod tests {
         assert!(!text.contains("top-secret"));
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["secret_configured"], true);
+    }
+
+    #[tokio::test]
+    async fn stdio_bridge_forwards_compact_json_bytes_directly() {
+        let mut out = Vec::new();
+        // Compact JSON with intentional key ordering/whitespace that DOM round-trip would alter.
+        let raw = br#"  {"z":1,"a":"hello","nested":[1,2,3]}  "#;
+        assert!(forward_bridge_json_bytes(&mut out, raw).await.unwrap());
+        assert_eq!(out, b"{\"z\":1,\"a\":\"hello\",\"nested\":[1,2,3]}\n");
+
+        // Multi-line JSON falls back to compact single-line NDJSON.
+        let mut out2 = Vec::new();
+        let pretty = b"{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1\n}\n";
+        assert!(forward_bridge_json_bytes(&mut out2, pretty).await.unwrap());
+        assert!(!out2[..out2.len() - 1].contains(&b'\n'));
+        assert_eq!(out2.last(), Some(&b'\n'));
+
+        // Non-JSON payload returns Ok(false) without writing bytes.
+        let mut out3 = Vec::new();
+        assert!(!forward_bridge_json_bytes(&mut out3, b"<html>502 Bad Gateway</html>").await.unwrap());
+        assert!(out3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn frame_latest_resource_reports_accurate_mime_type() {
+        let (_dir, state) = make_test_state();
+
+        // Idle default format is WebP -> should report image/webp (not hardcoded image/jpeg).
+        let list_idle = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 50, "method": "resources/list", "params": {} }),
+        )
+        .await
+        .unwrap();
+        let latest_idle = list_idle["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["uri"] == "frametray://frame/latest")
+            .unwrap();
+        assert_eq!(latest_idle["mimeType"], "image/webp");
+
+        // After capturing a PNG screenshot, frametray://frame/latest reports image/png.
+        let cap = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": { "format": "png", "profile": "overview" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cap["result"]["isError"], false);
+
+        let list_after = dispatch_value(
+            &state,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 52, "method": "resources/list", "params": {} }),
+        )
+        .await
+        .unwrap();
+        let latest_after = list_after["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["uri"] == "frametray://frame/latest")
+            .unwrap();
+        assert_eq!(latest_after["mimeType"], "image/png");
+    }
+
+    #[tokio::test]
+    async fn capture_screenshot_supports_lazy_multiregion_unchanged_and_live_hamming() {
+        let (_dir, state) = make_test_state();
+
+        // 1. Lazy metadata-only capture (include_image: false).
+        let lazy_resp = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": { "profile": "standard", "include_image": false }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lazy_resp["result"]["isError"], false);
+        let lazy_content = lazy_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(lazy_content.len(), 1);
+        assert_eq!(lazy_content[0]["type"], "text");
+        let lazy_meta: Value =
+            serde_json::from_str(lazy_content[0]["text"].as_str().unwrap()).unwrap();
+        let capture_id = lazy_meta["capture_id"].as_str().unwrap().to_string();
+        assert!(!lazy_meta["dhash"].as_str().unwrap().is_empty());
+        assert_eq!(lazy_meta["unchanged"], false);
+
+        // 2. Multi-region extraction from cached source_capture_id.
+        let multi_resp = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": {
+                        "source_capture_id": capture_id,
+                        "format": "png",
+                        "regions": [
+                            { "label": "top_left", "rect": { "x": 0, "y": 0, "width": 160, "height": 90 } },
+                            { "label": "center", "rect": { "x": 80, "y": 40, "width": 160, "height": 90 } }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi_resp["result"]["isError"], false);
+        let multi_content = multi_resp["result"]["content"].as_array().unwrap();
+        // 2 region image blocks + 1 text metadata block.
+        assert_eq!(multi_content.len(), 3);
+        assert_eq!(multi_content[0]["type"], "image");
+        assert_eq!(multi_content[1]["type"], "image");
+        assert_eq!(multi_content[2]["type"], "text");
+        let multi_meta: Value =
+            serde_json::from_str(multi_content[2]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(multi_meta["from_cache"], true);
+        assert_eq!(multi_meta["regions"].as_array().unwrap().len(), 2);
+        assert_eq!(multi_meta["regions"][0]["label"], "top_left");
+        assert_eq!(multi_meta["regions"][1]["label"], "center");
+
+        // 3. Normal capture populates latest_frame, and only_if_changed with same hash returns unchanged=true.
+        let full_resp = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": { "profile": "standard" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full_resp["result"]["isError"], false);
+        let full_content = full_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(full_content.len(), 2);
+        let full_meta: Value =
+            serde_json::from_str(full_content[1]["text"].as_str().unwrap()).unwrap();
+        let live_dhash = full_meta["dhash"].as_str().unwrap().to_string();
+
+        let unchanged_shot = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_capture_screenshot",
+                    "arguments": {
+                        "only_if_changed": true,
+                        "last_hash": live_dhash,
+                        "max_hamming": 6
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unchanged_shot["result"]["isError"], false);
+        let uc_content = unchanged_shot["result"]["content"].as_array().unwrap();
+        assert_eq!(uc_content.len(), 1);
+        let uc_meta: Value =
+            serde_json::from_str(uc_content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(uc_meta["unchanged"], true);
+
+        // 4. Get live frame with max_hamming tolerance (flip 1 bit of dhash -> still unchanged).
+        let hash_val = crate::ffmpeg::dedup::parse_dhash(&live_dhash).unwrap();
+        let one_bit_off = crate::ffmpeg::dedup::format_dhash(hash_val ^ 1);
+        let live_unchanged = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 64,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_get_live_frame",
+                    "arguments": {
+                        "only_if_changed": true,
+                        "last_hash": one_bit_off,
+                        "max_hamming": 2
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let live_meta: Value = serde_json::from_str(
+            live_unchanged["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(live_meta["unchanged"], true);
+
+        // 5. Get live frame with crop + format variant derivation.
+        let live_crop = dispatch_value(
+            &state,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 65,
+                "method": "tools/call",
+                "params": {
+                    "name": "frametray_get_live_frame",
+                    "arguments": {
+                        "crop": { "x": 10, "y": 10, "width": 120, "height": 80 },
+                        "format": "jpeg"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_crop["result"]["isError"], false);
+        let lc_content = live_crop["result"]["content"].as_array().unwrap();
+        assert_eq!(lc_content.len(), 2);
+        assert_eq!(lc_content[0]["mimeType"], "image/jpeg");
+        let lc_meta: Value =
+            serde_json::from_str(lc_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lc_meta["width"], 120);
+        assert_eq!(lc_meta["height"], 80);
+        assert!(lc_meta["transform"].is_object());
     }
 }

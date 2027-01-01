@@ -610,6 +610,275 @@ impl Storage {
         Ok(pruned)
     }
 
+    /// Prune ad-hoc screenshot files inside `data_dir/captures/` by age (`retention_hours`)
+    /// and maximum retained file count (`max_count`).
+    ///
+    /// Never follows symlinks or deletes files outside `data_dir/captures/`.
+    pub fn prune_captures(&self, retention_hours: u32, max_count: usize) -> Result<usize> {
+        let captures_dir = self.data_dir.join("captures");
+        if !captures_dir.is_dir() {
+            return Ok(0);
+        }
+        let canonical_captures = std::fs::canonicalize(&captures_dir)
+            .unwrap_or_else(|_| captures_dir.clone());
+
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(
+                u64::from(retention_hours).saturating_mul(3600),
+            ))
+            .unwrap_or(std::time::UNIX_EPOCH);
+
+        let mut entries: Vec<(PathBuf, std::time::SystemTime, String)> = Vec::new();
+        for entry in std::fs::read_dir(&captures_dir)?.flatten() {
+            let path = entry.path();
+            let sym_meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                continue;
+            }
+            let canonical_file = match std::fs::canonicalize(&path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if !canonical_file.starts_with(&canonical_captures) {
+                continue;
+            }
+            let modified = sym_meta
+                .modified()
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let name = entry.file_name().to_string_lossy().to_string();
+            entries.push((canonical_file, modified, name));
+        }
+
+        let mut pruned = 0usize;
+        let mut remaining = Vec::with_capacity(entries.len());
+
+        // 1. Delete files strictly older than retention_hours.
+        for (path, modified, name) in entries {
+            if modified < cutoff {
+                if std::fs::remove_file(&path).is_ok() {
+                    pruned += 1;
+                }
+            } else {
+                remaining.push((path, modified, name));
+            }
+        }
+
+        // 2. Enforce max_count by removing oldest remaining captures first.
+        if remaining.len() > max_count {
+            remaining.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            let to_remove = remaining.len() - max_count;
+            for (path, _, _) in remaining.into_iter().take(to_remove) {
+                if std::fs::remove_file(&path).is_ok() {
+                    pruned += 1;
+                }
+            }
+        }
+
+        Ok(pruned)
+    }
+
+    /// Enforce `max_disk_mb` across `data_dir`. If total disk usage exceeds the limit,
+    /// deletes oldest files in `data_dir/captures/` first, then oldest inactive `.mkv`
+    /// recordings inside `data_dir` without touching active session recordings or external files.
+    ///
+    /// A `max_disk_mb` of `0` disables the cap and returns `Ok(0)`.
+    pub fn enforce_max_disk_mb(&self, max_disk_mb: u64) -> Result<usize> {
+        if max_disk_mb == 0 {
+            return Ok(0);
+        }
+        self.enforce_max_disk_bytes(max_disk_mb.saturating_mul(1024 * 1024))
+    }
+
+    /// Byte-granularity implementation backing [`Self::enforce_max_disk_mb`].
+    pub fn enforce_max_disk_bytes(&self, max_disk_bytes: u64) -> Result<usize> {
+        if max_disk_bytes == 0 {
+            return Ok(0);
+        }
+        let mut current = self.total_disk_bytes()?;
+        if current <= max_disk_bytes {
+            return Ok(0);
+        }
+
+        let canonical_root = std::fs::canonicalize(&self.data_dir)
+            .unwrap_or_else(|_| self.data_dir.clone());
+        let mut deleted = 0usize;
+
+        // Phase 1: Delete oldest ad-hoc captures under `data_dir/captures/` first.
+        let captures_dir = self.data_dir.join("captures");
+        if captures_dir.is_dir() {
+            let canonical_captures = std::fs::canonicalize(&captures_dir)
+                .unwrap_or_else(|_| captures_dir.clone());
+            let mut cap_files: Vec<(PathBuf, std::time::SystemTime, String, u64)> = Vec::new();
+            for entry in std::fs::read_dir(&captures_dir)?.flatten() {
+                let path = entry.path();
+                let sym_meta = match std::fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                    continue;
+                }
+                let canonical_file = match std::fs::canonicalize(&path) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if !canonical_file.starts_with(&canonical_captures) {
+                    continue;
+                }
+                let modified = sym_meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let name = entry.file_name().to_string_lossy().to_string();
+                cap_files.push((canonical_file, modified, name, sym_meta.len()));
+            }
+            cap_files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            for (path, _, _, len) in cap_files {
+                if current <= max_disk_bytes {
+                    break;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    current = current.saturating_sub(len);
+                    deleted += 1;
+                }
+            }
+        }
+
+        if current <= max_disk_bytes {
+            return Ok(deleted);
+        }
+
+        // Phase 2: Delete oldest inactive `.mkv` recordings inside `data_dir`.
+        // Active sessions (`recording`, `paused`, `processing`) are strictly protected.
+        let (active_session_ids, db_candidates) = {
+            let conn = self.conn.lock().expect("storage mutex poisoned");
+            let mut active_stmt = conn.prepare(
+                "SELECT id FROM sessions WHERE status IN ('recording', 'paused', 'processing')",
+            )?;
+            let active_ids: std::collections::HashSet<String> = active_stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut stmt = conn.prepare(
+                "SELECT id, video_path, created_at, ended_at FROM sessions \
+                 WHERE video_path IS NOT NULL AND status NOT IN ('recording', 'paused', 'processing')",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let vpath: String = row.get(1)?;
+                let created_at: String = row.get(2)?;
+                let ended_at: Option<String> = row.get(3)?;
+                let ts = ended_at
+                    .as_deref()
+                    .map(parse_dt)
+                    .unwrap_or_else(|| parse_dt(&created_at));
+                Ok((id, vpath, ts))
+            })?;
+            let list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            (active_ids, list)
+        };
+
+        let mut mkv_candidates: Vec<(Option<String>, PathBuf, i64, u64)> = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+
+        for (sid, vpath_str, ts) in db_candidates {
+            let path = PathBuf::from(&vpath_str);
+            let is_mkv = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+            if !is_mkv {
+                continue;
+            }
+            let sym_meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                continue;
+            }
+            let canonical_file = match std::fs::canonicalize(&path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if !canonical_file.starts_with(&canonical_root) {
+                continue;
+            }
+            if seen_paths.insert(canonical_file.clone()) {
+                mkv_candidates.push((Some(sid), canonical_file, ts.timestamp_millis(), sym_meta.len()));
+            }
+        }
+
+        // Also scan `data_dir/sessions/*/*.mkv` for any untracked inactive `.mkv` files.
+        let sessions_dir = self.data_dir.join("sessions");
+        if sessions_dir.is_dir() {
+            for session_entry in std::fs::read_dir(&sessions_dir)?.flatten() {
+                let sdir = session_entry.path();
+                if !sdir.is_dir() {
+                    continue;
+                }
+                let dir_name = session_entry.file_name().to_string_lossy().to_string();
+                if active_session_ids.contains(&dir_name) {
+                    continue;
+                }
+                for file_entry in std::fs::read_dir(&sdir).into_iter().flatten().flatten() {
+                    let path = file_entry.path();
+                    let is_mkv = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+                    if !is_mkv {
+                        continue;
+                    }
+                    let sym_meta = match std::fs::symlink_metadata(&path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                        continue;
+                    }
+                    let canonical_file = match std::fs::canonicalize(&path) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    if !canonical_file.starts_with(&canonical_root) {
+                        continue;
+                    }
+                    if seen_paths.insert(canonical_file.clone()) {
+                        let ts_ms = sym_meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        mkv_candidates.push((None, canonical_file, ts_ms, sym_meta.len()));
+                    }
+                }
+            }
+        }
+
+        mkv_candidates.sort_by_key(|(_, _, ts_ms, _)| *ts_ms);
+
+        for (sid_opt, path, _, len) in mkv_candidates {
+            if current <= max_disk_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                if let Some(sid) = sid_opt {
+                    let conn = self.conn.lock().expect("storage mutex poisoned");
+                    let _ = conn.execute(
+                        "UPDATE sessions SET video_path = NULL WHERE id = ?1",
+                        params![sid],
+                    );
+                }
+                current = current.saturating_sub(len);
+                deleted += 1;
+            }
+        }
+
+        Ok(deleted)
+    }
+
     pub fn total_disk_bytes(&self) -> Result<u64> {
         Ok(dir_size_bytes(&self.data_dir))
     }
@@ -783,3 +1052,166 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         extraction: serde_json::from_str::<ExtractionOptions>(&extraction_json).unwrap_or_default(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
+
+    fn write_file_with_age(path: &Path, bytes: &[u8], age_secs: u64) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        if age_secs > 0 {
+            let mtime = SystemTime::now()
+                .checked_sub(Duration::from_secs(age_secs))
+                .unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+        }
+    }
+
+    fn make_session(
+        id: Uuid,
+        status: SessionStatus,
+        created_at: DateTime<Utc>,
+        video_path: Option<String>,
+    ) -> Session {
+        Session {
+            id,
+            title: format!("session-{id}"),
+            status,
+            tags: Vec::new(),
+            target: CaptureTarget::PrimaryDisplay,
+            created_at,
+            ended_at: if status == SessionStatus::Completed {
+                Some(created_at + chrono::Duration::minutes(5))
+            } else {
+                None
+            },
+            duration_sec: Some(300.0),
+            video_path,
+            frame_count: 0,
+            sheet_count: 0,
+            voxtray_session_id: None,
+            extraction: ExtractionOptions::default(),
+        }
+    }
+
+    #[test]
+    fn prune_captures_removes_expired_and_enforces_max_count() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let caps = dir.path().join("captures");
+
+        // 2 expired captures (>72h old) and 4 recent captures with staggered ages.
+        write_file_with_age(&caps.join("shot_old_1.webp"), b"old1", 100 * 3600);
+        write_file_with_age(&caps.join("shot_old_2.webp"), b"old2", 80 * 3600);
+        write_file_with_age(&caps.join("shot_recent_1.webp"), b"rec1", 400);
+        write_file_with_age(&caps.join("shot_recent_2.webp"), b"rec2", 300);
+        write_file_with_age(&caps.join("shot_recent_3.webp"), b"rec3", 200);
+        write_file_with_age(&caps.join("shot_recent_4.webp"), b"rec4", 100);
+
+        let pruned = storage.prune_captures(72, 2).unwrap();
+        assert_eq!(pruned, 4);
+        assert!(!caps.join("shot_old_1.webp").exists());
+        assert!(!caps.join("shot_old_2.webp").exists());
+        assert!(!caps.join("shot_recent_1.webp").exists());
+        assert!(!caps.join("shot_recent_2.webp").exists());
+        assert!(caps.join("shot_recent_3.webp").exists());
+        assert!(caps.join("shot_recent_4.webp").exists());
+    }
+
+    #[test]
+    fn prune_captures_handles_missing_dir_safely() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        assert_eq!(storage.prune_captures(72, 200).unwrap(), 0);
+    }
+
+    #[test]
+    fn enforce_max_disk_deletes_captures_first_then_inactive_mkvs_protecting_active() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+
+        // External video outside data_dir must NEVER be deleted.
+        let ext_dir = TempDir::new().unwrap();
+        let ext_mkv = ext_dir.path().join("external_source.mkv");
+        write_file_with_age(&ext_mkv, &vec![7u8; 600_000], 5000);
+
+        // 2 ad-hoc captures (400 KB each = 800 KB)
+        let caps = dir.path().join("captures");
+        let cap_old = caps.join("shot_1.webp");
+        let cap_new = caps.join("shot_2.webp");
+        write_file_with_age(&cap_old, &vec![1u8; 400_000], 1000);
+        write_file_with_age(&cap_new, &vec![2u8; 400_000], 500);
+
+        // 1 completed old session inside data_dir (600 KB)
+        let old_sid = Uuid::new_v4();
+        let (old_root, _, _) = storage.ensure_session_dirs(old_sid).unwrap();
+        let old_mkv = old_root.join("recording.mkv");
+        write_file_with_age(&old_mkv, &vec![3u8; 600_000], 3600);
+        let old_sess = make_session(
+            old_sid,
+            SessionStatus::Completed,
+            Utc::now() - chrono::Duration::hours(24),
+            Some(old_mkv.to_string_lossy().to_string()),
+        );
+        storage.upsert_session(&old_sess).unwrap();
+
+        // 1 completed session pointing to external video (must be skipped!)
+        let ext_sid = Uuid::new_v4();
+        let ext_sess = make_session(
+            ext_sid,
+            SessionStatus::Completed,
+            Utc::now() - chrono::Duration::hours(48),
+            Some(ext_mkv.to_string_lossy().to_string()),
+        );
+        storage.upsert_session(&ext_sess).unwrap();
+
+        // 1 ACTIVE recording session inside data_dir (700 KB — must NEVER be deleted!)
+        let active_sid = Uuid::new_v4();
+        let (active_root, _, _) = storage.ensure_session_dirs(active_sid).unwrap();
+        let active_mkv = active_root.join("recording.mkv");
+        write_file_with_age(&active_mkv, &vec![4u8; 700_000], 10);
+        let active_sess = make_session(
+            active_sid,
+            SessionStatus::Recording,
+            Utc::now() - chrono::Duration::minutes(2),
+            Some(active_mkv.to_string_lossy().to_string()),
+        );
+        storage.upsert_session(&active_sess).unwrap();
+
+        // Total data_dir is >2.1 MB (captures 800KB + old_mkv 600KB + active_mkv 700KB + sqlite).
+        // Enforce 1 MB cap via enforce_max_disk_mb(1):
+        // Should delete both captures first, then old_mkv (clearing its video_path),
+        // leaving active_mkv (700 KB + sqlite < 1 MB) and external_source.mkv untouched!
+        let deleted = storage.enforce_max_disk_mb(1).unwrap();
+        assert_eq!(deleted, 3);
+        assert!(!cap_old.exists(), "oldest capture should be deleted");
+        assert!(!cap_new.exists(), "newer capture should be deleted before mkvs");
+        assert!(!old_mkv.exists(), "oldest inactive mkv should be deleted");
+        assert!(active_mkv.exists(), "active recording mkv MUST NOT be deleted");
+        assert!(ext_mkv.exists(), "external video outside data_dir MUST NOT be deleted");
+
+        let refreshed_old = storage.get_session(old_sid).unwrap().unwrap();
+        assert!(
+            refreshed_old.video_path.is_none(),
+            "deleted mkv session should clear video_path in SQLite"
+        );
+        let refreshed_active = storage.get_session(active_sid).unwrap().unwrap();
+        assert!(refreshed_active.video_path.is_some());
+    }
+
+    #[test]
+    fn enforce_max_disk_mb_zero_is_noop() {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        write_file_with_age(&dir.path().join("captures/shot.webp"), b"hello", 0);
+        assert_eq!(storage.enforce_max_disk_mb(0).unwrap(), 0);
+        assert!(dir.path().join("captures/shot.webp").exists());
+    }
+}
+

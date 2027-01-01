@@ -2,6 +2,7 @@
 //! FFmpeg frame-extraction, and live-streaming daemon with native MCP & APIs.
 
 pub mod api;
+pub mod cache;
 pub mod capture;
 pub mod config;
 pub mod engine;

@@ -1,3 +1,4 @@
+pub mod change_detect;
 pub mod dedup;
 pub mod parser;
 pub mod pipeline;
@@ -10,14 +11,18 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::events::EventBus;
 use crate::models::{
     CaptureTarget, ContactSheetRecord, DaemonEvent, ExtractionMode, ExtractionOptions,
-    ExtractionResult, FrameRecord, Session, SessionStatus,
+    ExtractionResult, FrameFormat, FrameRecord, Session, SessionStatus,
 };
 use crate::storage::Storage;
+
+/// Default L2 8×8 block mean-luminance delta threshold for hybrid duplicate detection.
+const DEFAULT_BLOCK_DIFF_THRESHOLD: u8 = 18;
 
 /// Detected FFmpeg installation capabilities reported by `frametray devices` & `frametray_status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +33,8 @@ pub struct FfmpegInfo {
     pub hardware_encoders: Vec<String>,
     pub has_tile_filter: bool,
     pub has_select_filter: bool,
+    #[serde(default)]
+    pub has_libwebp: bool,
 }
 
 /// Resolve FFmpeg binary path from config override or system `PATH`.
@@ -38,7 +45,7 @@ pub fn resolve_ffmpeg_bin(configured: Option<&str>) -> String {
         .to_string()
 }
 
-/// Probe FFmpeg version, available H.264 encoders, and required filters.
+/// Probe FFmpeg version, available H.264 / image encoders, and required filters.
 pub async fn probe_ffmpeg(configured: Option<&str>, prefer_hardware: bool) -> Result<FfmpegInfo> {
     let bin = resolve_ffmpeg_bin(configured);
 
@@ -62,20 +69,21 @@ pub async fn probe_ffmpeg(configured: Option<&str>, prefer_hardware: bool) -> Re
         .await
         .context("failed to query ffmpeg encoders")?;
     let enc_text = String::from_utf8_lossy(&enc_out.stdout);
-    let mut all_h264 = Vec::new();
+    let mut all_encoders = Vec::new();
     for line in enc_text.lines() {
         let trimmed = line.trim();
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() >= 2 && parts[0].starts_with('V') {
-            all_h264.push(parts[1].to_string());
+            all_encoders.push(parts[1].to_string());
         }
     }
+    let has_libwebp = all_encoders.iter().any(|e| e == "libwebp");
     let hardware_encoders: Vec<String> = pipeline::HARDWARE_ENCODER_PRIORITY
         .iter()
-        .filter(|c| all_h264.iter().any(|e| e == *c))
+        .filter(|c| all_encoders.iter().any(|e| e == *c))
         .map(|s| (*s).to_string())
         .collect();
-    let selected_encoder = pipeline::select_best_encoder(&all_h264, prefer_hardware);
+    let selected_encoder = pipeline::select_best_encoder(&all_encoders, prefer_hardware);
 
     let flt_out = Command::new(&bin)
         .args(["-hide_banner", "-filters"])
@@ -93,6 +101,7 @@ pub async fn probe_ffmpeg(configured: Option<&str>, prefer_hardware: bool) -> Re
         hardware_encoders,
         has_tile_filter,
         has_select_filter,
+        has_libwebp,
     })
 }
 
@@ -127,8 +136,53 @@ pub async fn graceful_stop(child: &mut Child, timeout: Duration) -> Result<()> {
     }
 }
 
+enum ProcessedCandidate {
+    Dropped,
+    Kept {
+        fingerprint: change_detect::FrameFingerprint,
+        hamming: Option<u32>,
+        width: u32,
+        height: u32,
+        encoded: Vec<u8>,
+    },
+}
+
+/// Match the `showinfo` `pts_time` entry for 0-based `candidate_idx` from the bounded stderr channel.
+async fn next_pts_for(
+    candidate_idx: usize,
+    pts_rx: &mut mpsc::Receiver<parser::ShowInfoFrame>,
+    pending: &mut Option<parser::ShowInfoFrame>,
+) -> Option<f64> {
+    loop {
+        let item = if let Some(p) = pending.take() {
+            p
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), pts_rx.recv())
+                .await
+                .ok()
+                .flatten()?
+        };
+        if item.index < candidate_idx {
+            continue;
+        }
+        if item.index == candidate_idx {
+            return Some(item.pts_time);
+        }
+        // Received a future frame's showinfo line; preserve it for that later candidate.
+        *pending = Some(item);
+        return None;
+    }
+}
+
 /// Extract deduplicated, timestamped AI-ready frames (and optional contact sheets)
-/// from any local video file using FFmpeg `image2pipe` + `showinfo` + 64-bit `dHash`.
+/// from any local video file using streaming FFmpeg `image2pipe` + `showinfo` +
+/// hybrid `dHash`/block-delta deduplication.
+///
+/// Frames are processed incrementally as they arrive from FFmpeg's stdout pipe with
+/// bounded memory, CPU decode/dedup/encode offloaded to `spawn_blocking`, async disk
+/// writes via `tokio::fs::write`, and immediate FFmpeg termination once `opts.max_frames`
+/// is reached.
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_frames_to_session(
     ffmpeg_bin: &str,
     storage: &Storage,
@@ -186,44 +240,21 @@ pub async fn extract_frames_to_session(
     let stdout = child.stdout.take().context("missing ffmpeg stdout pipe")?;
     let stderr = child.stderr.take().context("missing ffmpeg stderr pipe")?;
 
-    // Drain stderr in background collecting showinfo PTS timestamps.
+    // Stream `showinfo` PTS timestamps through a bounded channel so memory stays O(1).
+    let (pts_tx, mut pts_rx) = mpsc::channel::<parser::ShowInfoFrame>(256);
     let stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
-        let mut pts_list: Vec<f64> = Vec::new();
         let mut tail_err = Vec::new();
         while let Ok(Some(line)) = reader.next_line().await {
             if let Some(info) = parser::parse_showinfo_line(&line) {
-                pts_list.push(info.pts_time);
+                // Ignore send errors if the consumer stopped early on `max_frames`.
+                let _ = pts_tx.send(info).await;
             } else if tail_err.len() < 30 {
                 tail_err.push(line);
             }
         }
-        (pts_list, tail_err)
+        tail_err
     });
-
-    // Read raw MJPEG frames from stdout.
-    let mut reader = BufReader::new(stdout);
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut splitter = parser::JpegPipeSplitter::new();
-    let mut raw_frames: Vec<Vec<u8>> = Vec::new();
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        raw_frames.extend(splitter.push(&chunk[..n]));
-    }
-
-    let status = child.wait().await?;
-    let (pts_list, tail_err) = stderr_task.await?;
-    if !status.success() {
-        session.status = SessionStatus::Failed;
-        storage.upsert_session(&session)?;
-        anyhow::bail!(
-            "ffmpeg frame extraction failed ({status}): {}",
-            tail_err.join(" | ")
-        );
-    }
 
     let start_offset = opts.start_sec.unwrap_or(0.0);
     let reason_label = match opts.mode {
@@ -233,77 +264,189 @@ pub async fn extract_frames_to_session(
         ExtractionMode::Range => "range",
     };
 
-    let candidate_frames = raw_frames.len();
+    let max_edge = opts.preset.max_edge();
+    let jpeg_quality = dedup::preset_jpeg_quality(max_edge);
+    let dedup_enabled = opts.dedup_enabled;
+    let dedup_max_hamming = opts.dedup_max_hamming;
+    let format = opts.format;
+
+    // Stream raw MJPEG frames from stdout and process incrementally without buffering the whole video.
+    let mut reader = BufReader::new(stdout);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut splitter = parser::JpegPipeSplitter::new();
+
+    let mut candidate_frames = 0usize;
     let mut dedup_dropped = 0usize;
-    let mut prev_hash: Option<u64> = None;
+    let mut prev_fp: Option<change_detect::FrameFingerprint> = None;
     let mut kept_frames: Vec<FrameRecord> = Vec::new();
     let mut kept_paths: Vec<PathBuf> = Vec::new();
+    let mut pending_pts: Option<parser::ShowInfoFrame> = None;
+    let mut stopped_early = false;
 
-    for (i, jpeg_bytes) in raw_frames.into_iter().enumerate() {
+    'read_loop: loop {
         if kept_frames.len() >= opts.max_frames {
+            stopped_early = true;
             break;
         }
-        let img = image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg)
-            .with_context(|| format!("failed to decode frame #{i} from ffmpeg pipe"))?;
-        let hash = dedup::compute_dhash(&img);
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let frames = splitter.push(&chunk[..n]);
+        for jpeg_bytes in frames {
+            if kept_frames.len() >= opts.max_frames {
+                stopped_early = true;
+                break 'read_loop;
+            }
+            let candidate_idx = candidate_frames;
+            candidate_frames += 1;
 
-        let hamming = prev_hash.map(|p| dedup::hamming_distance(p, hash));
-        if opts.dedup_enabled {
-            if let Some(dist) = hamming {
-                if dist <= opts.dedup_max_hamming {
+            let pts_time = next_pts_for(candidate_idx, &mut pts_rx, &mut pending_pts).await;
+            let prev_for_worker = prev_fp;
+
+            let outcome = tokio::task::spawn_blocking(move || -> Result<ProcessedCandidate> {
+                let img = image::load_from_memory_with_format(&jpeg_bytes, image::ImageFormat::Jpeg)
+                    .with_context(|| {
+                        format!("failed to decode frame #{candidate_idx} from ffmpeg pipe")
+                    })?;
+                let fp = change_detect::compute_fingerprint(&img);
+
+                let hamming = if let Some(prev) = prev_for_worker {
+                    let (is_dup, dist, _block_delta) = change_detect::is_duplicate(
+                        &prev,
+                        &fp,
+                        dedup_max_hamming,
+                        DEFAULT_BLOCK_DIFF_THRESHOLD,
+                    );
+                    if dedup_enabled && is_dup {
+                        return Ok(ProcessedCandidate::Dropped);
+                    }
+                    Some(dist)
+                } else {
+                    None
+                };
+
+                let (orig_w, orig_h) = (img.width(), img.height());
+                let needs_resize = max_edge > 0 && orig_w.max(orig_h) > max_edge;
+
+                let (width, height, encoded) = if format == FrameFormat::Jpeg && !needs_resize {
+                    // FFmpeg already scaled to <= preset.max_edge() and emitted MJPEG;
+                    // pass through original JPEG bytes to avoid redundant double-JPEG loss.
+                    (orig_w, orig_h, jpeg_bytes)
+                } else {
+                    let resized = if needs_resize {
+                        dedup::resize_max_edge_fast(img, max_edge, dedup::DEFAULT_FAST_RESIZE_FILTER)
+                    } else {
+                        img
+                    };
+                    let (rw, rh) = (resized.width(), resized.height());
+                    let enc = dedup::encode_image_with_options(
+                        &resized,
+                        dedup::EncodeOptions {
+                            format,
+                            quality: jpeg_quality,
+                            lossless: matches!(format, FrameFormat::Png | FrameFormat::Webp),
+                            fast_png: true,
+                        },
+                    )?;
+                    (rw, rh, enc)
+                };
+
+                Ok(ProcessedCandidate::Kept {
+                    fingerprint: fp,
+                    hamming,
+                    width,
+                    height,
+                    encoded,
+                })
+            })
+            .await
+            .context("frame extraction worker panicked")??;
+
+            let (fp, hamming, width, height, encoded) = match outcome {
+                ProcessedCandidate::Dropped => {
                     dedup_dropped += 1;
                     continue;
                 }
+                ProcessedCandidate::Kept {
+                    fingerprint,
+                    hamming,
+                    width,
+                    height,
+                    encoded,
+                } => (fingerprint, hamming, width, height, encoded),
+            };
+
+            prev_fp = Some(fp);
+
+            let frame_idx = kept_frames.len() + 1;
+            let ts_sec = pts_time
+                .map(|t| t + start_offset)
+                .unwrap_or(start_offset);
+            let ts_slug = format_ts_slug(ts_sec);
+            let file_name = format!("{frame_idx:05}_{ts_slug}.{}", opts.format.extension());
+            let file_path = frames_dir.join(&file_name);
+            tokio::fs::write(&file_path, encoded)
+                .await
+                .with_context(|| format!("failed to write extracted frame {}", file_path.display()))?;
+
+            let diff_score = hamming.map(|d| d as f32 / 64.0).unwrap_or(1.0);
+            let record = FrameRecord {
+                id: Uuid::new_v4(),
+                session_id,
+                index: frame_idx,
+                timestamp_sec: ts_sec,
+                file_path: file_path.to_string_lossy().to_string(),
+                width,
+                height,
+                dhash: dedup::format_dhash(fp.dhash),
+                diff_score,
+                reason: reason_label.to_string(),
+                created_at: Utc::now(),
+            };
+
+            bus.publish(DaemonEvent::FrameCaptured {
+                session_id: Some(session_id),
+                index: record.index,
+                timestamp_sec: record.timestamp_sec,
+                file_path: record.file_path.clone(),
+                dhash: record.dhash.clone(),
+                diff_score: record.diff_score,
+                reason: record.reason.clone(),
+            });
+
+            kept_paths.push(file_path);
+            kept_frames.push(record);
+
+            if kept_frames.len() >= opts.max_frames {
+                stopped_early = true;
+                break 'read_loop;
             }
         }
-        prev_hash = Some(hash);
+    }
 
-        let resized = dedup::resize_max_edge(img, opts.preset.max_edge());
-        let (width, height) = (resized.width(), resized.height());
-        let encoded = dedup::encode_image(
-            &resized,
-            opts.format,
-            dedup::preset_jpeg_quality(opts.preset.max_edge()),
-        )?;
+    // Close pipes and reap FFmpeg cleanly (terminating early if max_frames was reached).
+    drop(reader);
+    drop(pts_rx);
+    let status = if stopped_early {
+        let _ = child.kill().await;
+        child.wait().await.ok()
+    } else {
+        Some(child.wait().await?)
+    };
+    let tail_err = stderr_task.await.unwrap_or_default();
 
-        let frame_idx = kept_frames.len() + 1;
-        let ts_sec = pts_list
-            .get(i)
-            .copied()
-            .map(|t| t + start_offset)
-            .unwrap_or(start_offset);
-        let ts_slug = format_ts_slug(ts_sec);
-        let file_name = format!("{frame_idx:05}_{ts_slug}.{}", opts.format.extension());
-        let file_path = frames_dir.join(&file_name);
-        std::fs::write(&file_path, encoded)?;
-
-        let diff_score = hamming.map(|d| d as f32 / 64.0).unwrap_or(1.0);
-        let record = FrameRecord {
-            id: Uuid::new_v4(),
-            session_id,
-            index: frame_idx,
-            timestamp_sec: ts_sec,
-            file_path: file_path.to_string_lossy().to_string(),
-            width,
-            height,
-            dhash: dedup::format_dhash(hash),
-            diff_score,
-            reason: reason_label.to_string(),
-            created_at: Utc::now(),
-        };
-
-        bus.publish(DaemonEvent::FrameCaptured {
-            session_id: Some(session_id),
-            index: record.index,
-            timestamp_sec: record.timestamp_sec,
-            file_path: record.file_path.clone(),
-            dhash: record.dhash.clone(),
-            diff_score: record.diff_score,
-            reason: record.reason.clone(),
-        });
-
-        kept_paths.push(file_path);
-        kept_frames.push(record);
+    if !stopped_early {
+        if let Some(st) = status {
+            if !st.success() {
+                session.status = SessionStatus::Failed;
+                storage.upsert_session(&session)?;
+                anyhow::bail!(
+                    "ffmpeg frame extraction failed ({st}): {}",
+                    tail_err.join(" | ")
+                );
+            }
+        }
     }
 
     // Optional tiled contact sheets for low-token timeline scanning.
@@ -311,7 +454,8 @@ pub async fn extract_frames_to_session(
     if let Some((cols, rows)) = opts.contact_sheet {
         let per_sheet = (cols.max(1) * rows.max(1)) as usize;
         for (sheet_i, chunk_paths) in kept_paths.chunks(per_sheet).enumerate() {
-            let chunk_frames = &kept_frames[sheet_i * per_sheet..(sheet_i * per_sheet + chunk_paths.len())];
+            let chunk_frames =
+                &kept_frames[sheet_i * per_sheet..(sheet_i * per_sheet + chunk_paths.len())];
             let sheet_idx = sheet_i + 1;
             let sheet_path = sheets_dir.join(format!("sheet_{sheet_idx:03}.jpg"));
             let input_strs: Vec<String> = chunk_paths
